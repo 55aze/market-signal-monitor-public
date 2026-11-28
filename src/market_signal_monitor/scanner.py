@@ -104,6 +104,22 @@ def _expected_us_daily_open_candidate(instrument, timeframe, stamp, fetch_now):
     return (wall.date() == now_wall.date() and wall.hour == 9 and wall.minute == 30)
 
 
+def _exclude_spx_early_close_artifact(bars, instrument, timeframe):
+    """Exclude the observed post-close label without re-timing its OHLC."""
+    if (timeframe != "30m" or instrument.get("extended_session")
+            or (instrument.get("id"), instrument.get("exchange"), instrument.get("symbol"))
+            != ("SPX", "SP", "SPX")):
+        return bars, None
+    # NYSE closed at 18:00 UTC on 2026-11-27. The production SP:SPX
+    # regular-session feed returned this 18:30 UTC stamp; its provenance
+    # is unknown, but it cannot be used as a regular-session candle.
+    # Leave other dates, streams and exact session-close labels untouched.
+    stamp = pd.Timestamp("2026-11-27T18:30:00Z")
+    if stamp not in bars.index:
+        return bars, None
+    return bars.drop(index=stamp), stamp.isoformat()
+
+
 def run(config, *, mode="dry-run", since=None, selected=None, limit=None,
         fetcher=fetch_worker, client=None, now=None, status_store=None, ticker_store=None):
     run_started = time.monotonic()
@@ -203,6 +219,14 @@ def run(config, *, mode="dry-run", since=None, selected=None, limit=None,
                 if bars.empty:
                     raise InsufficientHistoryWarning("Provider returned no bars")
                 phase = "bar_validation"
+                bars, excluded_open = _exclude_spx_early_close_artifact(bars, instrument, timeframe)
+                if excluded_open is not None:
+                    report["warnings"].append({
+                        "stream": key, "kind": "excluded_post_close_provider_bar",
+                        "warning": f"Excluded observed post-close provider bar: {excluded_open}",
+                    })
+                    if bars.empty:
+                        raise InsufficientHistoryWarning("No bars remain after excluding the post-close label")
                 fetch_now = pd.Timestamp(datetime.now(timezone.utc))
                 close_policy = has_close_policy(instrument)
                 future_last = bars.index[-1] > fetch_now
