@@ -6,6 +6,7 @@ on:
       - 'tests/test_reporter*.py'
       - 'docs/trading-signal-watch-delivery-v3.md'
       - 'docs/durable-dispatch-journal.md'
+      - 'docs/reporter-provider-bridge-prompt.md'
       - '.github/workflows/reporter-delivery-tests.yml'
 permissions:
   contents: read

@@ -1,5 +1,11 @@
 # Durable reporter dispatch journal
 
+**Production candidate update:** use the [provider bridge](reporter-provider-bridge-prompt.md).
+The handoff-only mode below is an isolated safety primitive, not the proposed
+production path. The bridge preserves healthy legacy v3 acknowledgement and
+adds normal short-marker/provider-result confirmation with a private Library
+CAS registry. No Notion single-writer assumption is needed for that registry.
+
 Implementation is available for isolated verification; **the scheduled ChatGPT
 reporter has not been switched to this protocol**. Merging this branch alone does
 not deploy a reporter change. Scanner algorithms, pending outbox, receipt
