@@ -75,6 +75,12 @@ def recovery_events(bars, instrument, timeframe, now, latest, version,
     events = extract_events(suffix.iloc[26:], alternate, instrument, timeframe,
                             version, now, since=activation, backfill=False,
                             warmup=0, confirmations=confirmations, readiness=masks)
+    classify_events(events,previous,recovery,quality="observed_suffix_seed_agreement")
+    return events,evidence
+
+
+def classify_events(events,previous,recovery,quality=None):
+    """Keep historical discoveries silent even after the gap has been closed."""
     old_progress = previous.get("processed_through")
     live_ids = set(previous.get("live_event_ids", []))
     for event in events:
@@ -82,9 +88,8 @@ def recovery_events(bars, instrument, timeframe, now, latest, version,
         if old_progress and pd.Timestamp(event["timestamp"]) > pd.Timestamp(old_progress):
             live_ids.add(eid)
         event["backfill"] = eid not in live_ids
-        event["data_quality"] = "observed_suffix_seed_agreement"
-        event["historical_gap_present"] = True
-    # Retain all IDs from the recovery period: dropping IDs after a failed
-    # ticker-state write could convert an undelivered live event to history.
+        if quality:
+            event["data_quality"] = quality
+            event["historical_gap_present"] = True
     recovery["live_event_ids"] = sorted(live_ids)
-    return events,evidence
+    return events
