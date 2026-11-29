@@ -70,5 +70,6 @@ def reconcile(bars_index, instrument, timeframe, now, latest, continuous,
                  available_through=actual.isoformat(), processed_through=actual.isoformat(),
                  continuous_through=through, open_gaps=ledger,
                  pending_replay=pending_replay, history_unverified=unverified,
+                 live_event_ids=list(previous.get("live_event_ids", [])),
                  checked_at=pd.Timestamp(now).isoformat())
     return coverage, state
