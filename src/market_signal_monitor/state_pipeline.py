@@ -28,7 +28,8 @@ def _append_raw_signals(state, events, now):
             'at': confirmed, 'bar_at': event['timestamp'],
             'confirmed_at': confirmed, 'detected_at': event.get('first_seen'),
             'price': event.get('price'), 'value_unit': event.get('value_unit', 'Price'),
-            'market_timezone': event.get('market_timezone')})
+            'market_timezone': event.get('market_timezone'),
+            **{k:event[k] for k in ('data_quality','historical_gap_present') if k in event}})
         state.setdefault('raw_seen', []).append(event_id)
         seen.add(event_id)
 
