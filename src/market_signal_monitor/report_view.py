@@ -32,6 +32,12 @@ def watch_context(states, now, instruments):
                     timestamp=e.get('bar_at'), confirmation_at=e.get('confirmed_at'),
                     event_id=e.get('source_event_id')))
         for e in candidates:
+            revision = s.get('canonical_event_revisions',{}).get(e.get('event_id'))
+            if revision:
+                if revision['state']=='invalidated':
+                    continue
+                e = {**e,'timeframe':revision['timeframe'],'signal':revision['signal'],
+                     'timestamp':revision['bar_at'],'confirmation_at':revision['confirmation_at']}
             tf, direction = e.get('timeframe'), e.get('signal')
             at, confirmed = e.get('timestamp'), e.get('confirmation_at')
             if tf not in TF or direction not in {'Bottom', 'Sell'} or not at or not confirmed:
