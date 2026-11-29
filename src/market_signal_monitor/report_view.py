@@ -66,7 +66,14 @@ def watch_context(states, now, instruments):
             cells[tf] = dict(structure=compact_structure(tf, structure),
                 stream=(instrument['id'] + ':' + tf) if instrument else None,
                 bar_at=actual, confirmed_at=structure.get('confirmed_at'),
-                freshness='current' if current else 'unverified_or_stale', signals=latest)
+                freshness=('current_provisional' if freshness.get('historical_gap') else 'current')
+                          if current else 'unverified_or_stale', signals=latest)
+            if freshness.get('historical_gap'):
+                cells[tf].update(historical_gap=True, missing_count=freshness.get('missing_count'),
+                    structure_quality=freshness.get('structure_quality'),
+                    signal_quality=freshness.get('signal_quality'),
+                    continuous_through=freshness.get('continuous_through'),
+                    pending_replay_count=freshness.get('pending_replay_count'))
         rows.append(dict(ticker=ticker, market_timezone=zone, group_date=anchor_date,
             instrument_id=instrument['id'] if instrument else None,
             provider_symbol=instrument.get('symbol') if instrument else None,
