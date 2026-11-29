@@ -21,6 +21,7 @@ from .history import POLICY, dependency_masks, history_evidence
 from .recovery import reconcile
 from .recovery_signals import recovery_events, classify_events
 from .recovery_fetch import deep_fetch_request, deeper_fetch
+from .history_reconcile import replay_plan, queue_historical, historical_written, finish_replay
 
 
 class InsufficientHistoryWarning(RuntimeError):
@@ -324,6 +325,20 @@ def run(config, *, mode="dry-run", since=None, selected=None, limit=None,
                     recovery["signal_evidence"] = signal_evidence
                 elif recovery is not None and recovery.get("classification_active") and config.get("nonblocking_signal_recovery"):
                     classify_events(events,previous_recovery,recovery)
+                history_plan = None
+                history_candidates = []
+                if recovery is not None and config.get("nonblocking_history_replay"):
+                    if recovery.get("classification_active"):
+                        history_candidates = queue_historical(events,previous_recovery,recovery)
+                        events = [e for e in events if not e.get("backfill")]
+                    if recovery.get("pending_replay"):
+                        try:
+                            history_plan, reason = replay_plan(bars,instrument,timeframe,fetch_now,
+                                latest_processed,version,previous_recovery,recovery)
+                            if history_plan is None:
+                                recovery["replay_status"] = {"complete":False,"reason":reason}
+                        except (ValueError,RuntimeError,OSError) as exc:
+                            recovery["replay_status"] = {"complete":False,"reason":str(exc)[:500]}
                 current_structure = snapshot(bars.loc[latest_processed, "close"], calculated.loc[latest_processed])
                 current_structure["freshness"] = freshness
                 if recovery is not None:
@@ -375,7 +390,9 @@ def run(config, *, mode="dry-run", since=None, selected=None, limit=None,
                 if status_store is not None:
                     live_streams.append({"key": key, "page": status_page,
                                          "through": latest_processed, "events": events,
-                                         "structure": current_structure})
+                                         "structure": current_structure,
+                                         "instrument":instrument,"timeframe":timeframe,"ticker":ticker,
+                                         "history_plan":history_plan,"history_candidates":history_candidates})
             except InsufficientHistoryWarning as exc:
                 if engine_enabled:
                     ticker_batches[ticker][timeframe] = {"error": True, "coverage": freshness or {
@@ -464,6 +481,40 @@ def run(config, *, mode="dry-run", since=None, selected=None, limit=None,
                         report["errors"].append({"stream": skipped["key"], "kind": "status_write",
                                                  "error": f"Status write failed: {status_exc}"})
                 break
+        # Commit every current structure first. Historical repairs have their
+        # own bounded write budget and retry ledger; a failure here cannot
+        # roll back the already committed live observations.
+        if not delivery_failed and config.get("nonblocking_history_replay"):
+            budget = int(config.get("historical_write_budget",50))
+            for item in live_streams:
+                recovery = item["structure"].get("recovery")
+                if recovery is None:
+                    continue
+                if budget>0 and (item["history_plan"] or item["history_candidates"]):
+                    try:
+                        at = pd.Timestamp(datetime.now(timezone.utc)).isoformat()
+                        plan = item["history_plan"]
+                        if plan is not None:
+                            result = client.reconcile_history(plan,item["instrument"],item["timeframe"],
+                                version,at,max_mutations=budget)
+                            budget -= sum(result["counts"].values())
+                            finish_replay(recovery,item["structure"]["freshness"],result,at)
+                        for event in item["history_candidates"]:
+                            if budget<=0:
+                                break
+                            client.append(event)
+                            historical_written(recovery,event["event_id"])
+                            budget -= 1
+                        status_store.live_success(item["page"],item["through"],
+                            pd.Timestamp(datetime.now(timezone.utc)),structure=item["structure"])
+                    except (ValueError,RuntimeError,OSError) as exc:
+                        report["warnings"].append({"stream":item["key"],"kind":"historical_replay_pending",
+                                                   "warning":str(exc)[:500]})
+                if engine_enabled:
+                    batch = ticker_batches[item["ticker"]][item["timeframe"]]
+                    batch["historical_revisions"] = recovery.get("replay_journal",[])
+                    batch["error"] = (batch["coverage"]["status"] == "stale_tail" or
+                                      bool(batch["coverage"].get("historical_gap")))
     elif client and mode != "dry-run":
         for event in report["events"]:
             try:
