@@ -17,15 +17,17 @@ def reconcile(bars_index, instrument, timeframe, now, latest, continuous,
         raise ValueError("Provider returned data older than committed live structure")
     if continuous is not None and actual < pd.Timestamp(continuous):
         raise ValueError("Provider returned data older than verified continuity")
-    # Recheck from durable continuity, even if the original checkpoint is no
-    # longer in the provider window. All missing opens are retained, not just
-    # the twelve display entries. The historical range may be unverified.
+    # First scan checks from the legacy continuity watermark. Later scans check
+    # from committed processed progress while retaining exact older gaps.
+    scan_checkpoint = pd.Timestamp(processed) if processed else continuous
     freshness = assess_freshness(bars_index, instrument, timeframe, now, latest,
-        previous_through=continuous, enabled=enabled, include_all=True)
+        previous_through=scan_checkpoint, enabled=enabled, include_all=True)
     missing = set(freshness.pop("all_missing_bar_opens", []))
     returned = {pd.Timestamp(x).isoformat() for x in bars_index if x <= actual}
     ledger = dict(previous.get("open_gaps", {}))
     resolved = set(ledger) & returned
+    historical_resolved = {at for at in resolved if processed and
+                           pd.Timestamp(at) <= pd.Timestamp(processed)}
     for at in resolved:
         ledger.pop(at)
     for at in missing:
@@ -34,21 +36,22 @@ def reconcile(bars_index, instrument, timeframe, now, latest, continuous,
                           "reason": "expected_native_bar_missing"}
     # Do not lose historical gaps when a source no longer returns that range
     # or its calendar cannot currently be verified.
-    unverified = (freshness["status"] == "unverifiable" or
-                  (continuous is not None and
-                   (pd.Timestamp(continuous) < bars_index[0] or
-                    pd.Timestamp(continuous) not in bars_index)))
+    unverified = (bool(previous.get("history_unverified")) or
+                  freshness["status"] == "unverifiable" or
+                  (scan_checkpoint is not None and
+                   (pd.Timestamp(scan_checkpoint) < bars_index[0] or
+                    pd.Timestamp(scan_checkpoint) not in bars_index)))
     interior = sorted(at for at in ledger if pd.Timestamp(at) <= actual)
     tail = sorted(at for at in ledger if pd.Timestamp(at) > actual)
     # Advancing this checkpoint requires proven continuity AND completed
     # historical reconciliation. Phase one never closes a historical repair
     # merely because the missing timestamps reappeared.
-    pending_replay = sorted(set(previous.get("pending_replay", [])) | resolved)
+    pending_replay = sorted(set(previous.get("pending_replay", [])) | historical_resolved)
     blocked = bool(interior or pending_replay or unverified)
     through = (pd.Timestamp(continuous).isoformat() if continuous is not None else None)
     if not blocked and freshness["status"] in ("current", "stale_tail"):
         through = actual.isoformat()
-    elif continuous is not None and interior and not pending_replay and not unverified:
+    elif continuous is not None and interior and not pending_replay and not unverified and not processed:
         first_gap = pd.Timestamp(interior[0])
         valid = [x for x in bars_index if pd.Timestamp(continuous) <= x < first_gap]
         if valid:
