@@ -151,7 +151,7 @@ class Notion:
             'Reported At':{'date':{'start':delivered_at} if delivered_at else None},
             'Report ID':{'rich_text':rich(packet_id)}}})
 
-    def reconcile_history(self, plan, instrument, timeframe, version, now):
+    def reconcile_history(self, plan, instrument, timeframe, version, now, max_mutations=50):
         """Single-writer, retry-safe canonical history update.
 
         No historical event becomes a new raw delivery merely because it was
@@ -178,6 +178,7 @@ class Notion:
             raise ValueError("Duplicate computed historical event identity")
         seen, journal = set(), []
         counts = {"revised":0,"invalidated":0,"reactivated":0,"discovered":0}
+        deferred = 0
         for row in self.query(self.events_source,filters):
             props = row["properties"]
             old = json.loads(plain(props["Raw Payload"]))
@@ -196,6 +197,9 @@ class Notion:
             candidate = computed.get(eid)
             if old.get("signal") in plan["eligible"].get(at,[]):
                 new = revised_payload(old,candidate,now)
+                if new is not None and sum(counts.values())>=max_mutations:
+                    deferred += 1
+                    new = None
                 if new is not None:
                     # Only canonical analytical fields may change. The event
                     # identity and all delivery/receipt provenance stay intact.
@@ -218,12 +222,16 @@ class Notion:
                 continue
             if event["signal"] not in plan["eligible"].get(pd.Timestamp(event["timestamp"]).isoformat(),[]):
                 raise ValueError("Historical candidate has no verified decision")
+            if sum(counts.values())>=max_mutations:
+                deferred += 1
+                continue
             new = revised_payload(None,event,now)
             if not self.append(new):
                 raise ValueError("Historical event exists outside verified replay query; reconcile identity")
             counts["discovered"]+=1
             journal.extend(revision_summaries(new))
-        return {"complete":plan["complete"],"unready_decisions":plan["unready_decisions"],
+        return {"complete":plan["complete"] and not deferred,"deferred_mutations":deferred,
+                "unready_decisions":plan["unready_decisions"],
                 "start":plan["start"],"end":plan["end"],"counts":counts,"journal":journal}
 
     def append(self, event):
