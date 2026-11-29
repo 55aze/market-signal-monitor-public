@@ -114,5 +114,10 @@ def reconcile(bars_index, instrument, timeframe, now, latest, continuous,
                  resolved_gaps=resolved_evidence, bar_revision_evidence=revisions,
                  bar_fingerprints=packed,
                  replay_journal=list(previous.get("replay_journal", [])),
+                 pending_history_ids=dict(previous.get("pending_history_ids",{})),
+                 historical_written_ids=list(previous.get("historical_written_ids",[])),
+                 historical_catchup_start=previous.get("historical_catchup_start"),
+                 replay_status=previous.get("replay_status"),
+                 historical_reconciled_through=previous.get("historical_reconciled_through"),
                  checked_at=pd.Timestamp(now).isoformat())
     return coverage, state
