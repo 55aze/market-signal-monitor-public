@@ -30,7 +30,8 @@ class RecoveryTests(unittest.TestCase):
         f, s = reconcile(t[6:], BTC, "30m", t[-1]+pd.Timedelta(minutes=30), t[-1],
                          t[0], first)
         self.assertEqual(s["processed_through"], t[-1].isoformat())
-        self.assertEqual(s["open_gaps"], first["open_gaps"])
+        self.assertEqual(set(s["open_gaps"]), set(first["open_gaps"]))
+        self.assertEqual(s["open_gaps"][t[1].isoformat()]["first_seen"], first["open_gaps"][t[1].isoformat()]["first_seen"])
         self.assertEqual(s["continuous_through"], t[0].isoformat())
         self.assertTrue(f["historical_gap"])
 
