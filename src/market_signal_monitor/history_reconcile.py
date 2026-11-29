@@ -120,3 +120,49 @@ def revision_summaries(event,reported=False):
             value_unit=event.get("value_unit","Price"),
             notice_required=item["kind"]!="discovered" and (reported or not event["backfill"])))
     return result
+
+
+def queue_historical(events,previous,recovery):
+    """Keep catch-up writes off the critical path, with durable exact identities."""
+    pending = dict(previous.get("pending_history_ids",{}))
+    written = set(previous.get("historical_written_ids",[]))
+    candidates = []
+    for event in events:
+        if not event.get("backfill") or event["event_id"] in written:
+            continue
+        pending[event["event_id"]] = event["timestamp"]
+        candidates.append(event)
+    recovery["pending_history_ids"] = pending
+    recovery["historical_written_ids"] = sorted(written)
+    recovery["historical_catchup_start"] = min(pending.values()) if pending else None
+    return sorted(candidates,key=lambda e:(e["timestamp"],e["event_id"]))
+
+
+def historical_written(recovery,event_id):
+    pending = recovery["pending_history_ids"]
+    pending.pop(event_id,None)
+    recovery["historical_written_ids"] = sorted(set(recovery["historical_written_ids"])|{event_id})
+    recovery["historical_catchup_start"] = min(pending.values()) if pending else None
+
+
+def finish_replay(recovery,freshness,result,now):
+    """Advance historical continuity only after the canonical event writes finish."""
+    journal = {r["revision_id"]:r for r in recovery.get("replay_journal",[])}
+    journal.update({r["revision_id"]:r for r in result["journal"]})
+    recovery["replay_journal"] = sorted(journal.values(),key=lambda r:(r["observed_at"],r["revision_id"]))
+    recovery["replay_status"] = {k:v for k,v in result.items() if k!="journal"}
+    recovery["replay_status"]["checked_at"] = now
+    if not result["complete"]:
+        return
+    recovery["pending_replay"] = []
+    recovery["historical_reconciled_through"] = result["end"]
+    latest = pd.Timestamp(recovery["processed_through"])
+    interior = any(pd.Timestamp(at)<=latest for at in recovery["open_gaps"])
+    freshness["pending_replay_count"] = 0
+    freshness["historical_replay_pending"] = False
+    if not interior and not recovery["history_unverified"]:
+        recovery["continuous_through"] = recovery["processed_through"]
+        freshness["continuous_through"] = recovery["continuous_through"]
+        freshness["historical_gap"] = False
+        freshness["data_gap_present"] = False
+        freshness["structure_quality"] = "native_recomputed"
