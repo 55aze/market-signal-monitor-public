@@ -579,7 +579,8 @@ def run(config, *, mode="dry-run", since=None, selected=None, limit=None,
                               membership=config.get("theme_membership"),
                               exposure=config.get("exposure_groups"),
                               operational_errors=operational_errors, coverage=coverage,
-                              signal_report=True, instruments=config["instruments"])
+                              signal_report=True, instruments=config["instruments"],
+                              include_corrections=bool(config.get("historical_correction_reporting")))
                 report['packet_diagnostics'] = packet_diagnostics(data)
                 packet_phase = 'publish'
                 publish_packet(client, engine_config["report_page"], data)
