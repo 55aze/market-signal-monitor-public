@@ -11,6 +11,7 @@ from .events import extract_events, indicator_version
 from .indicator import calculate
 from .notion import rich
 from .confirmation import confirmation_times, has_close_policy, policy_id
+from .recovery_revisions import encode_recovery, decode_recovery
 
 
 def utcnow():
@@ -70,7 +71,7 @@ class StatusStore:
         checkpoint = pd.Timestamp(value['start']) if value else None
         encoded = ''.join(x.get('plain_text', x.get('text', {}).get('content', ''))
                           for x in row['properties'].get('Current Structure', {}).get('rich_text', []))
-        self._recovery_states[row['id']] = json.loads(encoded).get('recovery', {}) if encoded else {}
+        self._recovery_states[row['id']] = decode_recovery(json.loads(encoded).get('recovery', {})) if encoded else {}
         # Populate additive display columns even when a higher timeframe is not due.
         if ('Freshness Status' in getattr(self, 'freshness_fields', set())
                 and not row['properties'].get('Freshness Status', {}).get('select')):
@@ -121,7 +122,12 @@ class StatusStore:
                           f"processed_through={recovery.get('processed_through')}")
                 props['Unresolved Gap'] = {'rich_text': rich(reason)}
         if structure is not None:
+            structure = dict(structure)
+            if recovery is not None:
+                structure['recovery'] = encode_recovery(recovery)
             raw = json.dumps(structure, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
+            if len(rich(raw)) > 95:
+                raise ValueError('Current Structure exceeds durable Notion capacity; refusing truncation')
             props['Current Structure'] = {'rich_text': rich(raw)}
         if structure and structure.get('freshness'):
             props.update(self.freshness_properties(structure['freshness']))
