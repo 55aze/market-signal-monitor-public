@@ -168,7 +168,7 @@ def packet(states, *, now, since, membership=None, exposure=None,
             data['report_items'] = [{**item, **{k:e.get(k) for k in (
                 'ticker', 'origin_tf', 'signal', 'price', 'value_unit', 'bar_at',
                 'confirmed_at', 'market_timezone')}
-                , **{k:e[k] for k in ('data_quality','historical_gap_present','revision_kind','revision_id','revision_state','previous_price','detected_at') if k in e}}
+                , **{k:e[k] for k in ('data_quality','historical_gap_present','revision_kind','revision_id','revision_state','previous_price','detected_at') if k in e and (k!='detected_at' or e['kind']=='HISTORICAL_CORRECTION')}}
                 for item, e in zip(data['report_items'], events[:count])]
             data['affected_states'] = []
             data['themes'] = []
