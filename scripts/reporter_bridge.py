@@ -117,12 +117,17 @@ def validate_manifest(raw, ref, registry, claim):
     return value
 
 
-def read_prior(result, registry, load_manifest, now, current_run_id):
+def read_prior(result, registry, load_manifest, now, current_run_id, covered_ids=()):
     """Use healthy legacy v3 unchanged; new proof is exact actual body + short marker."""
     source(result, now, current_run_id)
     content = result['content_text']
     claims = registry['claims']
     owned = {did: c for did, c in claims.items() if c['run_id'] == result['run_id']}
+    # The validated persisted receipt is already authoritative for these IDs.
+    # Do not reopen full historical assets, and do not derive a new ack here.
+    covered = set(covered_ids)
+    if owned and all(set(c['item_ids']) <= covered for c in owned.values()):
+        return {'kind': 'already_recorded', 'ids': []}
     if PREFIX not in content:
         # A registered run whose marker vanished stays unknown. Never reinterpret
         # its error as non-delivery or manufacture a legacy result for it.
@@ -180,8 +185,21 @@ def plan(packet, delivered, registry, result, load_manifest, now, current_run_id
             candidate['captures'].append({'sha256': h, 'result': deepcopy(result)})
             originals.append(result)
     proven, uncertainty = registry['baseline_delivered_ids'][:], []
+    covered = set(persisted['item_ids']) | set(proven)
+    evidence_cache = {}
+    def load_once(did, ref):
+        key = (did, ref['sha256'])
+        if key not in evidence_cache:
+            try:
+                evidence_cache[key] = load_manifest(did, ref)
+            except OSError as exc:
+                evidence_cache[key] = exc
+        value = evidence_cache[key]
+        if isinstance(value, OSError):
+            raise value
+        return value
     for actual in originals:
-        prior = read_prior(actual, registry, load_manifest, now, current_run_id)
+        prior = read_prior(actual, registry, load_once, now, current_run_id, covered)
         if prior['kind'] == 'complete':
             proven.extend(prior['ids'])
         elif prior['kind'] == 'unconfirmed':
@@ -203,7 +221,23 @@ def plan(packet, delivered, registry, result, load_manifest, now, current_run_id
             'ack_receipt': ack, 'registry_candidate': candidate,
             'registry_changed': candidate != registry,
             'unknown_ids': sorted(reserved - set(union)), 'quarantine_ids': sorted(qids - set(union)),
-            'unverified_result_runs': uncertainty, 'notify': bool(selected)}
+            'unverified_result_runs': uncertainty, 'notify': bool(selected),
+            'evidence_read_count': len(evidence_cache)}
+
+
+def required_evidence(packet, delivered, registry, result, now, current_run_id):
+    """Discover only exact unacknowledged evidence needed, without fetching bytes.
+
+    Uses the same validation/parser as plan. A known unavailable manifest is
+    unknown, never an ack. This output is only a download list, not a decision.
+    """
+    needed = {}
+    def collect(did, ref):
+        needed[did] = {'dispatch_id': did, **deepcopy(ref)}
+        raise FileNotFoundError('evidence discovery only')
+    plan(packet, delivered, registry, result, collect, now, current_run_id)
+    return {'manifests': list(needed.values()), 'max_full_downloads': len(needed),
+            'max_full_download_bytes': sum(r['size_bytes'] for r in needed.values())}
 
 
 def prepare(packet, decision, registry, body, rendered_ids, now, run_id, assets=None):
@@ -273,7 +307,7 @@ def release(before, candidate, actual, write_result, expected_version, library_f
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('command', choices=['init', 'plan', 'prepare', 'reserve', 'release'])
+    p.add_argument('command', choices=['init', 'requirements', 'plan', 'prepare', 'reserve', 'release'])
     for key in ['registry', 'packet', 'delivered', 'quarantine', 'provider-result', 'decision', 'body',
                 'rendered-ids', 'assets', 'manifest', 'manifest-ref', 'candidate', 'actual', 'write-result', 'out']:
         p.add_argument('--'+key, type=Path)
@@ -299,6 +333,9 @@ def main(argv=None):
         if a.command == 'init':
             out = initialize(a.automation_id, a.destination, raw(a.delivered).decode(), read(a.quarantine),
                              read(a.provider_result), a.now, a.run_id)
+        elif a.command == 'requirements':
+            out = required_evidence(read(a.packet), raw(a.delivered).decode(), read(a.registry),
+                                    read(a.provider_result) if a.provider_result else None, a.now, a.run_id)
         elif a.command == 'plan':
             out = plan(read(a.packet), raw(a.delivered).decode(), read(a.registry),
                        read(a.provider_result) if a.provider_result else None, manifests, a.now, a.run_id)

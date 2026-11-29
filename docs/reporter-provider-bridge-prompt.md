@@ -102,7 +102,17 @@ fixtures to the production conversation. Do not use handoff-only transport.
    an empty registry. Retain the observed current_version_number for every write.
    Verify registry automation/destination match the configured originals.
 
-3. Materialize required prepared evidence by each registry claim's exact
+3. First run reporter_bridge.py requirements using the same exact registry,
+   Packet, Delivered IDs, original provider result and actual current run/time.
+   It performs source validation and returns a download list only, never an ack.
+   Materialize only that list: already acknowledged historical batches require
+   zero full evidence downloads, even on a cold start. Do not loop over all claims.
+   Cache each verified immutable reference for this iteration. Track actual
+   full_download_count and full_download_bytes; they must not exceed the returned
+   max_full_downloads / max_full_download_bytes. Reuse verified local files when
+   re-planning after a write. On a refreshed snapshot, fetch only newly required
+   references; duplicate full downloads per immutable file must remain zero.
+   Materialize required prepared evidence by each listed claim's exact
    library_file_id + file_id + returned file_name. Do not resolve it by filename
    search or substitute latest. Store locally as <dispatch_id>.json and verify
    its exact recorded byte count and SHA-256. Evidence files are immutable:
@@ -177,6 +187,11 @@ python reporter_bridge.py init --automation-id "$AUTOMATION" --destination "$DES
   --delivered delivered.txt --quarantine quarantine.json --provider-result provider-result.json \
   --now "$STARTED_AT" --run-id "$CURRENT_RUN" --out registry.json
 
+python reporter_bridge.py requirements --automation-id "$AUTOMATION" --destination "$DESTINATION" \
+  --registry registry.json --packet packet.json --delivered delivered.txt \
+  --provider-result provider-result.json --now "$STARTED_AT" --run-id "$CURRENT_RUN" \
+  --out evidence-requirements.json
+
 python reporter_bridge.py plan --automation-id "$AUTOMATION" --destination "$DESTINATION" \
   --registry registry.json --packet packet.json --delivered delivered.txt \
   --provider-result provider-result.json --manifest-dir evidence \
@@ -222,3 +237,35 @@ Before activation, leave delivery-v3 unchanged. After activation, rollback must
 retain registry reservations: all not-provably-delivered claimed IDs must enter
 the old gate's quarantine before returning to old output generation. Do not
 clear the 24 historical items, remove evidence files or replay uncertain batches.
+
+
+## Bounded full-asset reads and isolated replay
+
+`requirements` and `plan` use the same parser. A valid persisted receipt covering
+all IDs in a registered run makes its full manifest unnecessary; this fast path
+adds no acknowledgement and still validates the original provider source and
+stored capture hash. If a receipt loses an ID, the original captured result and
+its exact immutable evidence must prove it again. There is no trusted status
+shortcut. Uncaptured unknown results have no evidence to fetch and stay reserved.
+
+The measured guard is **zero repeated full downloads per immutable file in an
+iteration, and zero historical full-asset downloads for fully acknowledged
+claims**. The fixtures cover 100 resolved dispatches: 0 required/read manifests;
+remove one delivered ID: exactly 1 required/read manifest and exact receipt
+restoration. The registry still grows and is read/validated in full; this guard
+bounds asset downloads, not total registry bytes or all execution time.
+
+Run the deterministic CLI replay with:
+
+```sh
+PYTHONPATH=tests python -m unittest test_reporter_bridge_replay -v
+```
+
+Every report is synthetic and marked `测试，不是真实交易信号`. The eight replay
+cases cover exact Unicode/marker bytes, success and quiet repeat, acknowledgement
+write committed with response lost, pointer overwritten after/before capture,
+output with temporarily missing provider read, two concurrent distinct runs,
+pre-write failure/retry, ambiguous reservation response, Unicode normalization
+and partial-body damage. Fixture storage/provider records are explicitly labeled
+and never claimed as real sends. See [native canary protocol](reporter-native-canary.md)
+for the distinct hosted entry-point test and its capability prerequisites.

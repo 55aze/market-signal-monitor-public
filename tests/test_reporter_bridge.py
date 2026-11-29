@@ -242,6 +242,62 @@ class BridgeTests(unittest.TestCase):
         with self.assertRaisesRegex(gate.GateError,'unrelated registry state'):
             bridge.release(registry,candidate,candidate,write,0,'fixture-registry',raw)
 
+    def test_resolved_history_zero_downloads_and_receipt_regression_reopens_only_missing(self):
+        registry = deepcopy(self.registry)
+        all_ids = gate.persisted_receipt(OLD, NOW)['item_ids'][:]
+        for n in range(100):
+            packet = current_packet(1, offset=n)
+            decision = {'ack_receipt': None, 'item_ids': packet['acknowledgement_ids']}
+            raw = bridge.prepare(packet, decision, registry, 'synthetic ' + str(n),
+                                 decision['item_ids'], NOW, 'fixture-history-' + str(n))
+            m = gate.loads(raw.decode())
+            ref = dict(library_file_id='fixture-evidence-'+str(n), file_id='fixture-file-'+str(n),
+                       file_name='fixture.json', sha256=bridge.sha(raw), size_bytes=len(raw))
+            self.raws[m['dispatch_id']] = raw
+            registry = bridge.reserve(registry, packet, OLD, raw, ref, NOW)
+            actual = dict(run_id=m['run_id'], created_at='2026-10-31T04:00:03Z',
+                          content_text=m['body']+'\n\n'+bridge.PREFIX+m['dispatch_id']+':'+bridge.sha(raw)+':'+m['body_sha256'],
+                          content_truncated=False, is_failure_message=False)
+            registry['captures'].append({'result':actual,'sha256':bridge.sha(bridge.encoded(actual))})
+            all_ids.extend(m['item_ids'])
+        # Cold invocation: no persistent cache is needed for already covered IDs.
+        delivered = persisted(all_ids)
+        required = bridge.required_evidence(self.next_packet(), delivered, registry, None, NEXT, 'fixture-next')
+        self.assertEqual(required, dict(manifests=[], max_full_downloads=0, max_full_download_bytes=0))
+        decision = bridge.plan(self.next_packet(), delivered, registry, None,
+                               lambda *args: self.fail('resolved evidence reopened'), NEXT, 'fixture-next')
+        self.assertEqual(decision['evidence_read_count'], 0)
+        self.assertIsNone(decision['ack_receipt'])
+        # Losing one persisted ID reopens exactly its immutable manifest; it is
+        # never acknowledged based only on reservation state or a status flag.
+        regressed = persisted(all_ids[:-1])
+        required = bridge.required_evidence(self.next_packet(), regressed, registry, None, NEXT, 'fixture-next')
+        self.assertEqual(required['max_full_downloads'], 1)
+        restored = bridge.plan(self.next_packet(), regressed, registry, None, self.load, NEXT, 'fixture-next')
+        self.assertEqual(restored['evidence_read_count'], 1)
+        self.assertEqual(restored['ack_receipt']['item_ids'], all_ids)
+
+    def test_required_evidence_unique_and_source_validation_not_bypassed_when_covered(self):
+        registry, actual = self.emitted()
+        first = self.plan(registry, actual, self.next_packet(), NEXT, 'fixture-next')
+        registry = first['registry_candidate']
+        variant = {**actual, 'fixture_metadata': 'different hash, same original body'}
+        required = bridge.required_evidence(self.next_packet(), OLD, registry, variant, NEXT, 'fixture-next')
+        self.assertEqual(required['max_full_downloads'], 1)
+        calls = []
+        def load(did, ref):
+            calls.append(did)
+            return self.load(did, ref)
+        decision = bridge.plan(self.next_packet(), OLD, registry, variant, load, NEXT, 'fixture-next')
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(decision['evidence_read_count'], 1)
+        delivered = gate.compact(first['ack_receipt'])
+        for bad in [{**actual, 'content_truncated':True}, {**actual, 'run_id':None}]:
+            with self.assertRaises(gate.GateError):
+                bridge.required_evidence(self.next_packet(), delivered, registry, bad, NEXT, 'fixture-next')
+        with self.assertRaises(gate.GateError):
+            bridge.required_evidence(self.next_packet(), delivered, registry, actual, NEXT, actual['run_id'])
+
     def test_cli_outputs_private_files_not_report_bytes_on_stdout(self):
         with tempfile.TemporaryDirectory() as directory:
             d=Path(directory)
