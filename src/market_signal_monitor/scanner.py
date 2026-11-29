@@ -19,7 +19,7 @@ from .confirmation import confirmation_times, has_close_policy, policy_id
 from .freshness import assess_freshness, gap_error, scan_due
 from .history import POLICY, dependency_masks, history_evidence
 from .recovery import reconcile
-from .recovery_signals import recovery_events
+from .recovery_signals import recovery_events, classify_events
 from .recovery_fetch import deep_fetch_request, deeper_fetch
 
 
@@ -206,7 +206,9 @@ def run(config, *, mode="dry-run", since=None, selected=None, limit=None,
             ticker = instrument.get("notion_ticker", instrument["id"])
             status_page = previous_through = freshness = recovery = None
             recovery_enabled = bool(config.get('nonblocking_gap_recovery') and timeframe == '30m'
-                                    and mode == 'live' and hasattr(status_store, 'load_recovery'))
+                                    and mode == 'live' and hasattr(status_store, 'load_recovery')
+                                    and instrument["id"] in config.get("nonblocking_gap_recovery_instruments",
+                                                                       [i["id"] for i in instruments]))
             previous_recovery = {}
             deep_attempt = None
             phase = "status_read"
@@ -277,7 +279,9 @@ def run(config, *, mode="dry-run", since=None, selected=None, limit=None,
                     freshness, recovery = reconcile(
                         bars.index, instrument, timeframe, fetch_now, latest_processed,
                         previous_through, previous=previous_recovery,
-                        enabled=close_policy)
+                        enabled=close_policy,
+                        bars=bars if config.get("nonblocking_history_replay") else None,
+                        fingerprint_limit=config.get("bars",5000))
                     if deep_attempt:
                         recovery["deep_attempt"] = deep_attempt
                     elif previous_recovery.get("deep_attempt"):
@@ -318,6 +322,8 @@ def run(config, *, mode="dry-run", since=None, selected=None, limit=None,
                         version, since, previous_recovery, recovery)
                     freshness["signal_quality"] = signal_evidence["quality"]
                     recovery["signal_evidence"] = signal_evidence
+                elif recovery is not None and recovery.get("classification_active") and config.get("nonblocking_signal_recovery"):
+                    classify_events(events,previous_recovery,recovery)
                 current_structure = snapshot(bars.loc[latest_processed, "close"], calculated.loc[latest_processed])
                 current_structure["freshness"] = freshness
                 if recovery is not None:
