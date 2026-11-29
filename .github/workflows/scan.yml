@@ -68,6 +68,12 @@ jobs:
                   if key in overlay:
                       value[key] = overlay[key]
               value["ticker_engine"]["enabled"] = os.environ.get("TICKER_ENGINE_ENABLED") == "true"
+          # Scoped recovery rollout. Keep existing v1 reporter and delivery receipts.
+          value["nonblocking_gap_recovery"] = True
+          value["nonblocking_signal_recovery"] = True
+          value["nonblocking_history_replay"] = True
+          value["nonblocking_gap_recovery_instruments"] = ["DXY", "BRENT", "XAUUSD", "US10Y", "US30Y"]
+          value["historical_correction_reporting"] = False
           p = pathlib.Path("config/universe.json")
           p.write_text(json.dumps(value))
           p.chmod(0o600)
