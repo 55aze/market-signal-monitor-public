@@ -19,6 +19,7 @@ from .confirmation import confirmation_times, has_close_policy, policy_id
 from .freshness import assess_freshness, gap_error, scan_due
 from .history import POLICY, dependency_masks, history_evidence
 from .recovery import reconcile
+from .recovery_signals import recovery_events
 
 
 class InsufficientHistoryWarning(RuntimeError):
@@ -254,15 +255,17 @@ def run(config, *, mode="dry-run", since=None, selected=None, limit=None,
                         raise RuntimeError("Durable live checkpoint is absent from fetched history; gap cannot be ruled out")
 
                 phase = "data_gap"
+                previous_recovery = {}
                 if recovery_enabled:
+                    previous_recovery = status_store.load_recovery(status_page)
                     freshness, recovery = reconcile(
                         bars.index, instrument, timeframe, fetch_now, latest_processed,
-                        previous_through, previous=status_store.load_recovery(status_page),
+                        previous_through, previous=previous_recovery,
                         enabled=close_policy)
                     if freshness.get("historical_gap"):
                         report["warnings"].append({
                             "stream": key, "kind": "data_gap",
-                            "warning": "Historical gap retained; current structure provisional; signals withheld pending replay",
+                            "warning": "Historical gap retained; current structure provisional; signal eligibility evaluated independently",
                             "freshness": freshness})
                 else:
                     freshness = assess_freshness(
@@ -289,6 +292,12 @@ def run(config, *, mode="dry-run", since=None, selected=None, limit=None,
                     if str(exc) == "Insufficient history after warmup and latest-bar exclusion":
                         raise InsufficientHistoryWarning(str(exc)) from None
                     raise
+                if recovery is not None and freshness.get("historical_gap") and config.get("nonblocking_signal_recovery"):
+                    events, signal_evidence = recovery_events(
+                        bars, instrument, timeframe, fetch_now, latest_processed,
+                        version, since, previous_recovery, recovery)
+                    freshness["signal_quality"] = signal_evidence["quality"]
+                    recovery["signal_evidence"] = signal_evidence
                 current_structure = snapshot(bars.loc[latest_processed, "close"], calculated.loc[latest_processed])
                 current_structure["freshness"] = freshness
                 if recovery is not None:
