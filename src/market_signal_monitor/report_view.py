@@ -32,6 +32,12 @@ def watch_context(states, now, instruments):
                     timestamp=e.get('bar_at'), confirmation_at=e.get('confirmed_at'),
                     event_id=e.get('source_event_id')))
         for e in candidates:
+            revision = s.get('canonical_event_revisions',{}).get(e.get('event_id'))
+            if revision:
+                if revision['state']=='invalidated':
+                    continue
+                e = {**e,'timeframe':revision['timeframe'],'signal':revision['signal'],
+                     'timestamp':revision['bar_at'],'confirmation_at':revision['confirmation_at']}
             tf, direction = e.get('timeframe'), e.get('signal')
             at, confirmed = e.get('timestamp'), e.get('confirmation_at')
             if tf not in TF or direction not in {'Bottom', 'Sell'} or not at or not confirmed:
@@ -66,7 +72,14 @@ def watch_context(states, now, instruments):
             cells[tf] = dict(structure=compact_structure(tf, structure),
                 stream=(instrument['id'] + ':' + tf) if instrument else None,
                 bar_at=actual, confirmed_at=structure.get('confirmed_at'),
-                freshness='current' if current else 'unverified_or_stale', signals=latest)
+                freshness=('current_provisional' if freshness.get('historical_gap') else 'current')
+                          if current else 'unverified_or_stale', signals=latest)
+            if freshness.get('historical_gap'):
+                cells[tf].update(historical_gap=True, missing_count=freshness.get('missing_count'),
+                    structure_quality=freshness.get('structure_quality'),
+                    signal_quality=freshness.get('signal_quality'),
+                    continuous_through=freshness.get('continuous_through'),
+                    pending_replay_count=freshness.get('pending_replay_count'))
         rows.append(dict(ticker=ticker, market_timezone=zone, group_date=anchor_date,
             instrument_id=instrument['id'] if instrument else None,
             provider_symbol=instrument.get('symbol') if instrument else None,

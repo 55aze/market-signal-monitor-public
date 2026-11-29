@@ -253,7 +253,7 @@ def scan_due(instrument, timeframe, checkpoint, now):
 
 
 def assess_freshness(bars_index, instrument, timeframe, now, latest_processed,
-                     previous_through=None, enabled=True):
+                     previous_through=None, enabled=True, include_all=False):
     now, actual = _utc(now), _utc(latest_processed)
     checkpoint = _utc(previous_through) if previous_through is not None else None
     base = {"checked_at": now.isoformat(), "status": "unverifiable", "verification": "disabled" if not enabled else None,
@@ -292,6 +292,8 @@ def assess_freshness(bars_index, instrument, timeframe, now, latest_processed,
     else:
         status, relevant = "current", []
     serialized, truncated = _serialize(relevant)
+    if include_all:
+        base["all_missing_bar_opens"] = [x.isoformat() for x in relevant]
     base.update({"status": status, "missing_count": len(relevant),
                  "missing_bar_opens": serialized, "missing_truncated": truncated})
     return base

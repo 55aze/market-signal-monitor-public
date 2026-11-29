@@ -11,6 +11,7 @@ from .events import extract_events, indicator_version
 from .indicator import calculate
 from .notion import rich
 from .confirmation import confirmation_times, has_close_policy, policy_id
+from .recovery_revisions import encode_recovery, decode_recovery
 
 
 def utcnow():
@@ -31,6 +32,7 @@ class StatusStore:
     def __init__(self, client, source):
         self.client, self.source = client, source
         self._attempt_assessments = {}
+        self._recovery_states = {}
 
     def preflight(self):
         actual = self.client.request('GET', f'data_sources/{self.source}')['properties']
@@ -67,6 +69,9 @@ class StatusStore:
         row = self._row(stream)
         value = row['properties']['Continuous Through'].get('date')
         checkpoint = pd.Timestamp(value['start']) if value else None
+        encoded = ''.join(x.get('plain_text', x.get('text', {}).get('content', ''))
+                          for x in row['properties'].get('Current Structure', {}).get('rich_text', []))
+        self._recovery_states[row['id']] = decode_recovery(json.loads(encoded).get('recovery', {})) if encoded else {}
         # Populate additive display columns even when a higher timeframe is not due.
         if ('Freshness Status' in getattr(self, 'freshness_fields', set())
                 and not row['properties'].get('Freshness Status', {}).get('select')):
@@ -77,6 +82,9 @@ class StatusStore:
                 if freshness:
                     self.live_freshness(row['id'], freshness)
         return row['id'], checkpoint
+
+    def load_recovery(self, page):
+        return self._recovery_states.get(page, {})
 
     @staticmethod
     def _run_url_props():
@@ -100,8 +108,26 @@ class StatusStore:
                  'Continuous Through': {'date': {'start': pd.Timestamp(through).isoformat()}},
                  'Error': {'rich_text': []}, 'Unresolved Gap': {'rich_text': []},
                  **self._run_url_props()}
+        recovery = (structure or {}).get('recovery')
+        if recovery is not None:
+            through = recovery.get('continuous_through')
+            props['Continuous Through'] = {'date': {'start': through} if through else None}
+            gaps = recovery.get('open_gaps', {})
+            pending = recovery.get('pending_replay', [])
+            if gaps or pending or recovery.get('history_unverified'):
+                reason = (f"{len(gaps)} missing expected opens; {len(pending)} recovered opens pending replay; "
+                          f"history_unverified={recovery.get('history_unverified', False)}; "
+                          f"first_missing={min(gaps) if gaps else None}; "
+                          f"available_through={recovery.get('available_through')}; "
+                          f"processed_through={recovery.get('processed_through')}")
+                props['Unresolved Gap'] = {'rich_text': rich(reason)}
         if structure is not None:
+            structure = dict(structure)
+            if recovery is not None:
+                structure['recovery'] = encode_recovery(recovery)
             raw = json.dumps(structure, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
+            if len(rich(raw)) > 95:
+                raise ValueError('Current Structure exceeds durable Notion capacity; refusing truncation')
             props['Current Structure'] = {'rich_text': rich(raw)}
         if structure and structure.get('freshness'):
             props.update(self.freshness_properties(structure['freshness']))

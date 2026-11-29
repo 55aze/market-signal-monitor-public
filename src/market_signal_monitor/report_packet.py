@@ -126,7 +126,13 @@ def _report_line(event):
         return (f"{event['ticker']} · {event.get('origin_tf', 'unknown')} "
                 f"{event.get('signal', 'unknown')} · {event.get('price')} "
                 f"{event.get('value_unit', 'Price')} · bar_at={event.get('bar_at')} · "
-                f"confirmed_at={event.get('confirmed_at')}")
+                f"confirmed_at={event.get('confirmed_at')}"
+                + (f" · data_quality={event['data_quality']}" if event.get('data_quality') else ""))
+    if event['kind']=='HISTORICAL_CORRECTION':
+        return (f"HISTORICAL CORRECTION · {event['ticker']} · {event['origin_tf']} · "
+                f"{event['signal']} · {event['revision_kind']} · "
+                f"original_bar={event['bar_at']} · previous={event.get('previous_price')} · "
+                f"revised={event.get('price')} · revision_at={event['at']}")
     change = f"{event['from']} → {event['to']}" if 'from' in event and 'to' in event else ''
     return (f"{event['ticker']} · {event['kind']} {change} · "
             f"{event.get('origin_tf', '')} {event.get('direction', '')} · at={event['at']} · "
@@ -135,12 +141,14 @@ def _report_line(event):
 
 def packet(states, *, now, since, membership=None, exposure=None,
            max_items=MAX_BATCH_ITEMS, max_chars=MAX_PACKET_CHARS,
-           operational_errors=None, coverage=None, signal_report=False, instruments=None):
+           operational_errors=None, coverage=None, signal_report=False, instruments=None,
+           include_corrections=False):
     """Publish an oldest-first prefix; only acknowledgement consumes the outbox."""
     if type(max_items) is not int or max_items < 1 or type(max_chars) is not int or not 0 < max_chars <= MAX_PACKET_CHARS:
         raise ValueError('Invalid packet budget')
+    report_kinds = {'RAW_SIGNAL','HISTORICAL_CORRECTION'} if include_corrections else {'RAW_SIGNAL'}
     events = sorted([e for s in states for e in s['pending']
-                     if not signal_report or e['kind'] == 'RAW_SIGNAL'],
+                     if not signal_report or e['kind'] in report_kinds],
                     key=lambda e: (stamp(e['at']), e['id']))
     if signal_report:
         from .report_view import watch_context
@@ -153,12 +161,15 @@ def packet(states, *, now, since, membership=None, exposure=None,
         data = _packet(states, events[:count], now=now, since=since,
                        membership=membership, exposure=exposure)
         if signal_report:
-            data['presentation'] = 'signals-and-current-structure-v1'
+            data['presentation'] = ('signals-and-current-structure-v2' if include_corrections
+                                    else 'signals-and-current-structure-v1')
             data['watch_context'] = watch
-            data['internal_record_count'] = sum(e['kind'] != 'RAW_SIGNAL' for s in states for e in s['pending'])
+            data['internal_record_count'] = sum(e['kind'] not in report_kinds for s in states for e in s['pending'])
             data['report_items'] = [{**item, **{k:e.get(k) for k in (
                 'ticker', 'origin_tf', 'signal', 'price', 'value_unit', 'bar_at',
-                'confirmed_at', 'market_timezone')}} for item, e in zip(data['report_items'], events[:count])]
+                'confirmed_at', 'market_timezone')}
+                , **{k:e[k] for k in ('data_quality','historical_gap_present','revision_kind','revision_id','revision_state','previous_price','detected_at') if k in e and (k!='detected_at' or e['kind']=='HISTORICAL_CORRECTION')}}
+                for item, e in zip(data['report_items'], events[:count])]
             data['affected_states'] = []
             data['themes'] = []
             data['coverage_snapshot'] = {}

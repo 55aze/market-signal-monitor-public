@@ -151,6 +151,89 @@ class Notion:
             'Reported At':{'date':{'start':delivered_at} if delivered_at else None},
             'Report ID':{'rich_text':rich(packet_id)}}})
 
+    def reconcile_history(self, plan, instrument, timeframe, version, now, max_mutations=50):
+        """Single-writer, retry-safe canonical history update.
+
+        No historical event becomes a new raw delivery merely because it was
+        discovered during a replay. Existing delivery fields are never patched.
+        """
+        from .history_reconcile import revised_payload, revision_summaries, revision_state
+        import pandas as pd
+        ticker = instrument.get("notion_ticker",instrument["id"])
+        session = "extended" if instrument.get("extended_session") else "regular"
+        source = f"tvDatafeed {instrument['exchange']}:{instrument['symbol']} / {session} / splits"
+        filters = {"and":[
+            {"property":"Symbol","rich_text":{"equals":ticker}},
+            {"property":"Timeframe","select":{"equals":timeframe}},
+            {"property":"Source","rich_text":{"equals":source}},
+            {"property":"Indicator Version","rich_text":{"equals":version}},
+            {"property":"Timestamp","date":{"on_or_after":plan["start"]}},
+            {"property":"Timestamp","date":{"on_or_before":plan["end"]}},
+        ]}
+        def plain(prop):
+            return "".join(x.get("plain_text",x.get("text",{}).get("content",""))
+                           for x in prop.get("rich_text",[]))
+        computed = {e["event_id"]:e for e in plan["events"]}
+        if len(computed)!=len(plan["events"]):
+            raise ValueError("Duplicate computed historical event identity")
+        seen, journal = set(), []
+        counts = {"revised":0,"invalidated":0,"reactivated":0,"discovered":0}
+        deferred = 0
+        for row in self.query(self.events_source,filters):
+            props = row["properties"]
+            old = json.loads(plain(props["Raw Payload"]))
+            eid = plain(props["Event ID"])
+            if (not eid or eid in seen or old.get("event_id")!=eid
+                    or old.get("indicator_version")!=version or old.get("ticker")!=ticker
+                    or old.get("timeframe")!=timeframe or old.get("exchange")!=instrument["exchange"]
+                    or old.get("symbol")!=instrument["symbol"] or old.get("session")!=session):
+                raise ValueError("Historical event identity is missing, ambiguous or mismatched")
+            seen.add(eid)
+            at = pd.Timestamp(old["timestamp"]).isoformat()
+            if not pd.Timestamp(plan["start"])<=pd.Timestamp(at)<=pd.Timestamp(plan["end"]):
+                raise ValueError("Historical query returned event outside replay scope")
+            reported = bool(props.get("Surfaced",{}).get("checkbox") or
+                         (props.get("Report Status",{}).get("select") or {}).get("name")=="Reported")
+            candidate = computed.get(eid)
+            if old.get("signal") in plan["eligible"].get(at,[]):
+                new = revised_payload(old,candidate,now)
+                if new is not None and sum(counts.values())>=max_mutations:
+                    deferred += 1
+                    new = None
+                if new is not None:
+                    # Only canonical analytical fields may change. The event
+                    # identity and all delivery/receipt provenance stay intact.
+                    updated = event_properties(new,None)
+                    for field in ("Event ID","Ticker","Symbol","Timeframe","Timestamp",
+                                  "First Seen","Backfill","Record Origin","Report Status",
+                                  "Surfaced","Source","Indicator Version"):
+                        updated.pop(field,None)
+                    if revision_state(new)=="invalidated":
+                        updated["Validation"]={"select":{"name":"Invalidated"}}
+                        updated["Event"]={"title":rich("[Invalidated] "+f"{ticker} {timeframe} {new['signal']} {market_time(new)}")}
+                    if len(updated["Raw Payload"]["rich_text"])>95:
+                        raise ValueError("Historical event revision history requires archival")
+                    self.request("PATCH",f"pages/{row['id']}",{"properties":updated})
+                    counts[new["_reconciliation"]["history"][-1]["kind"]]+=1
+                    old=new
+            journal.extend(revision_summaries(old,reported=reported))
+        for eid,event in computed.items():
+            if eid in seen:
+                continue
+            if event["signal"] not in plan["eligible"].get(pd.Timestamp(event["timestamp"]).isoformat(),[]):
+                raise ValueError("Historical candidate has no verified decision")
+            if sum(counts.values())>=max_mutations:
+                deferred += 1
+                continue
+            new = revised_payload(None,event,now)
+            if not self.append(new):
+                raise ValueError("Historical event exists outside verified replay query; reconcile identity")
+            counts["discovered"]+=1
+            journal.extend(revision_summaries(new))
+        return {"complete":plan["complete"] and not deferred,"deferred_mutations":deferred,
+                "unready_decisions":plan["unready_decisions"],
+                "start":plan["start"],"end":plan["end"],"counts":counts,"journal":journal}
+
     def append(self, event):
         rows = list(self.query(self.events_source,
                     {"property": "Event ID", "rich_text": {"equals": event["event_id"]}}))

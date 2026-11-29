@@ -1,0 +1,141 @@
+name: Isolated gap recovery verification
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'src/market_signal_monitor/recovery.py'
+      - 'tests/test_nonblocking_recovery.py'
+      - '.github/workflows/gap-recovery-verification.yml'
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TZ: UTC
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -e . -r requirements-tv.txt
+      - name: Full regression suite
+        run: python -m unittest discover -s tests -v
+      - name: Native five-stream read-only replay
+        run: |
+          python - <<'PY'
+          import json
+          import pandas as pd
+          from market_signal_monitor.scanner import run,fetch_worker
+          from market_signal_monitor.recovery_revisions import encode_recovery,decode_recovery
+          from market_signal_monitor.notion import rich
+          from copy import deepcopy
+          import sys
+          sys.path.insert(0,'tests')
+          from test_history_recovery import MemoryNotion
+          class NoWrites:
+              def preflight(self): pass
+              def append(self, event): return False
+          checkpoints={
+              'DXY':'2026-10-23T20:30Z',
+              'BRENT':'2026-11-25T22:30Z',
+              'XAUUSD':'2026-11-26T19:00Z',
+              'US10Y':'2026-11-27T19:30Z',
+              'US30Y':'2026-11-27T19:00Z',
+          }
+          class MemoryStatus:
+              def __init__(self): self.saved={}; self.errors=[]
+              def preflight(self): pass
+              def load_live(self,key): return key,pd.Timestamp(checkpoints[key.split(':')[0]])
+              def load_recovery(self,page): return {}
+              def live_attempt(self,page,at): pass
+              def live_failure(self,page,status,error,at): self.errors.append([page,str(error)])
+              def live_success(self,page,through,at,structure=None): self.saved[page]=structure
+          config=json.load(open('config/universe.example.json'))
+          config['instruments']=[i for i in config['instruments'] if i['id'] in checkpoints]
+          assert len(config['instruments'])==5
+          for instrument in config['instruments']: instrument['timeframes']=['30m']
+          config['timeframes']=['30m']
+          config['nonblocking_gap_recovery']=True
+          config['nonblocking_signal_recovery']=True
+          config['nonblocking_history_replay']=True
+          config['ticker_engine']={'enabled':False}
+          store=MemoryStatus()
+          native={}
+          def capture(instrument,timeframe,n):
+              bars=fetch_worker(instrument,timeframe,n)
+              native[instrument['id']]=bars
+              return bars
+          report=run(config,mode='live',since='2026-10-23T20:30Z',
+                     client=NoWrites(),status_store=store,fetcher=capture)
+          print(json.dumps({'errors':report['errors'],'status_failures':store.errors}))
+          for page,structure in store.saved.items():
+              recovery=structure['recovery']
+              freshness=structure['freshness']
+              encoded=encode_recovery(recovery)
+              assert decode_recovery(encoded)==recovery
+              persisted={**structure,'recovery':encoded}
+              assert len(rich(json.dumps(persisted,separators=(',',':'))))<=95
+              print('RECOVERY_RESULT '+json.dumps(dict(stream=page,
+                  **{k:recovery[k] for k in ('expected_through','available_through',
+                  'processed_through','continuous_through','pending_replay','history_unverified')},
+                  open_gaps=sorted(recovery['open_gaps']),
+                  signal_evidence=recovery.get('signal_evidence'),
+                  **{k:freshness[k] for k in ('status','structure_quality','signal_quality')})))
+          assert not report['errors'],report['errors']
+          assert len(store.saved)==5,store.errors
+          for page,structure in store.saved.items():
+              assert pd.Timestamp(structure['recovery']['processed_through']) > pd.Timestamp(checkpoints[page.split(':')[0]])
+          dxy=store.saved['DXY:30m']['recovery'].get('signal_evidence',{})
+          assert all(dxy.get('ready',{}).get(k) for k in ('DXDX','DBJGXC')),dxy
+
+          # Fault injection uses one actual captured, completed DXY bar. No
+          # synthetic quote is represented as market evidence.
+          from market_signal_monitor.confirmation import confirmation_times
+          from market_signal_monitor.recovery_signals import suffix_evidence,stable_masks
+          from market_signal_monitor.indicator import calculate
+          inst=next(i for i in config['instruments'] if i['id']=='DXY')
+          raw=native['DXY']
+          now=pd.Timestamp.now(tz='UTC')
+          confirmed=confirmation_times(raw,inst,'30m',strict_since=pd.Timestamp('2026-10-23T20:30Z'))
+          latest=max(at for at,close in zip(raw.index,confirmed) if close<=now)
+          suffix=suffix_evidence(raw,inst,'30m',now,latest)
+          masks=stable_masks(calculate(suffix),calculate(suffix.iloc[26:])).loc[:latest]
+          stable_tail=0
+          for ok in reversed(masks.all(axis=1).tolist()):
+              if not ok: break
+              stable_tail+=1
+          assert stable_tail>=2,stable_tail
+          missing=masks.index[-min(6,stable_tail)]
+          checkpoint=raw.index[raw.index.get_loc(missing)-1]
+          class DurableMemory:
+              def __init__(self): self.saved=None; self.errors=[]
+              def preflight(self): pass
+              def load_live(self,key):
+                  return key,pd.Timestamp(self.saved['recovery']['continuous_through']) if self.saved else checkpoint
+              def load_recovery(self,page): return deepcopy(self.saved['recovery']) if self.saved else {}
+              def live_attempt(self,page,at): pass
+              def live_failure(self,page,status,error,at): self.errors.append(str(error))
+              def live_success(self,page,through,at,structure=None): self.saved=deepcopy(structure)
+          test_config={**config,'instruments':[inst]}
+          db=MemoryNotion()
+          memory=DurableMemory()
+          first=run(test_config,mode='live',since=checkpoint.isoformat(),client=db,status_store=memory,
+                    fetcher=lambda *args:raw.drop(index=missing))
+          assert not first['errors'],first['errors']
+          assert missing.isoformat() in memory.saved['recovery']['open_gaps']
+          assert memory.saved['recovery']['processed_through']==latest.isoformat()
+          second=run(test_config,mode='live',since=checkpoint.isoformat(),client=db,status_store=memory,
+                     fetcher=lambda *args:raw)
+          assert not second['errors'],second['errors']
+          recovered=memory.saved['recovery']
+          assert missing.isoformat() not in recovered['open_gaps']
+          assert not recovered['pending_replay'],recovered.get('replay_status')
+          assert recovered['continuous_through']==latest.isoformat()
+          assert not any(not e.get('backfill') for e in second['events'])
+          print('NATIVE_RESTORE_RESULT '+json.dumps(dict(injected_missing_open=missing.isoformat(),
+                processed_through=recovered['processed_through'],continuous_through=recovered['continuous_through'],
+                open_gap_count=len(recovered['open_gaps']),pending_replay_count=len(recovered['pending_replay']),
+                replay_status=recovered.get('replay_status'),new_live_events=len(second['events']))))
+          PY

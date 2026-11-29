@@ -18,6 +18,10 @@ from .snapshot import snapshot
 from .confirmation import confirmation_times, has_close_policy, policy_id
 from .freshness import assess_freshness, gap_error, scan_due
 from .history import POLICY, dependency_masks, history_evidence
+from .recovery import reconcile
+from .recovery_signals import recovery_events, classify_events
+from .recovery_fetch import deep_fetch_request, deeper_fetch
+from .history_reconcile import replay_plan, queue_historical, historical_written, finish_replay
 
 
 class InsufficientHistoryWarning(RuntimeError):
@@ -195,16 +199,25 @@ def run(config, *, mode="dry-run", since=None, selected=None, limit=None,
               "status": "running", "streams": [], "events": [], "created": 0, "existing": 0,
               "warnings": initial_warnings, "errors": []}
     frames, live_streams = {}, []
+    deep_recovery_budget = 1  # bounded extra provider fetch across the whole run
     version = indicator_version(config["pine_sha256"])
     for instrument in instruments:
         for timeframe in instrument.get("timeframes", config["timeframes"]):
             key = f"{instrument['id']}:{timeframe}"
             ticker = instrument.get("notion_ticker", instrument["id"])
-            status_page = previous_through = freshness = None
+            status_page = previous_through = freshness = recovery = None
+            recovery_enabled = bool(config.get('nonblocking_gap_recovery') and timeframe == '30m'
+                                    and mode == 'live' and hasattr(status_store, 'load_recovery')
+                                    and instrument["id"] in config.get("nonblocking_gap_recovery_instruments",
+                                                                       [i["id"] for i in instruments]))
+            previous_recovery = {}
+            deep_attempt = None
             phase = "status_read"
             try:
                 if status_store is not None:
                     status_page, previous_through = status_store.load_live(key)
+                    if recovery_enabled:
+                        previous_recovery = status_store.load_recovery(status_page)
                     if (mode == "live" and config.get("schedule_by_close", False)
                             and not scan_due(instrument, timeframe, previous_through, now)):
                         report["streams"].append({"stream": key, "status": "skipped_not_due",
@@ -218,6 +231,18 @@ def run(config, *, mode="dry-run", since=None, selected=None, limit=None,
                 fetch_seconds = time.monotonic() - fetch_started
                 if bars.empty:
                     raise InsufficientHistoryWarning("Provider returned no bars")
+                if recovery_enabled and deep_recovery_budget and has_close_policy(instrument):
+                    try:
+                        deep_attempt = deep_fetch_request(previous_recovery, bars, instrument,
+                            timeframe, pd.Timestamp(datetime.now(timezone.utc)), config.get("bars", 5000),
+                            max_bars=config.get("gap_recovery_max_bars", 12000))
+                    except (ValueError, RuntimeError, OSError) as exc:
+                        report["warnings"].append({"stream":key,"kind":"historical_retry_unavailable",
+                                                   "warning":str(exc)[:500]})
+                    if deep_attempt:
+                        deep_recovery_budget -= 1
+                        bars, deep_attempt = deeper_fetch(fetcher, bars, instrument, timeframe,
+                            pd.Timestamp(datetime.now(timezone.utc)), deep_attempt, native_fetcher=fetch_worker)
                 phase = "bar_validation"
                 bars, excluded_open = _exclude_spx_early_close_artifact(bars, instrument, timeframe)
                 if excluded_open is not None:
@@ -244,17 +269,34 @@ def run(config, *, mode="dry-run", since=None, selected=None, limit=None,
                     raise InsufficientHistoryWarning("No confirmed bar is currently available")
 
                 phase = "checkpoint_validation"
-                if previous_through is not None:
+                if previous_through is not None and not recovery_enabled:
                     if latest_processed < previous_through:
                         raise RuntimeError("Provider history ends before the durable live checkpoint")
                     if previous_through < bars.index[0] or previous_through not in bars.index:
                         raise RuntimeError("Durable live checkpoint is absent from fetched history; gap cannot be ruled out")
 
                 phase = "data_gap"
-                freshness = assess_freshness(
-                    bars.index, instrument, timeframe, fetch_now, latest_processed,
-                    previous_through=previous_through, enabled=close_policy
-                )
+                if recovery_enabled:
+                    freshness, recovery = reconcile(
+                        bars.index, instrument, timeframe, fetch_now, latest_processed,
+                        previous_through, previous=previous_recovery,
+                        enabled=close_policy,
+                        bars=bars if config.get("nonblocking_history_replay") else None,
+                        fingerprint_limit=config.get("bars",5000))
+                    if deep_attempt:
+                        recovery["deep_attempt"] = deep_attempt
+                    elif previous_recovery.get("deep_attempt"):
+                        recovery["deep_attempt"] = previous_recovery["deep_attempt"]
+                    if freshness.get("historical_gap"):
+                        report["warnings"].append({
+                            "stream": key, "kind": "data_gap",
+                            "warning": "Historical gap retained; current structure provisional; signal eligibility evaluated independently",
+                            "freshness": freshness})
+                else:
+                    freshness = assess_freshness(
+                        bars.index, instrument, timeframe, fetch_now, latest_processed,
+                        previous_through=previous_through, enabled=close_policy
+                    )
                 if freshness["status"] == "interior_gap":
                     if status_store is not None and status_page and hasattr(status_store, 'live_freshness'):
                         status_store.live_freshness(status_page, freshness)
@@ -267,7 +309,7 @@ def run(config, *, mode="dry-run", since=None, selected=None, limit=None,
                 readiness = dependency_masks(calculated) if dependency_policy else None
                 warmup = 0 if dependency_policy else _warmup_for(config, timeframe)
                 try:
-                    events = extract_events(bars, calculated, instrument, timeframe, version, fetch_now,
+                    events = [] if freshness.get("historical_gap") else extract_events(bars, calculated, instrument, timeframe, version, fetch_now,
                                             since=since, backfill=historical,
                                             limit=limit if limit is not None else config.get("backfill_limits", {}).get(timeframe, 10),
                                             warmup=warmup, confirmations=confirmations, readiness=readiness)
@@ -275,8 +317,32 @@ def run(config, *, mode="dry-run", since=None, selected=None, limit=None,
                     if str(exc) == "Insufficient history after warmup and latest-bar exclusion":
                         raise InsufficientHistoryWarning(str(exc)) from None
                     raise
+                if recovery is not None and freshness.get("historical_gap") and config.get("nonblocking_signal_recovery"):
+                    events, signal_evidence = recovery_events(
+                        bars, instrument, timeframe, fetch_now, latest_processed,
+                        version, since, previous_recovery, recovery)
+                    freshness["signal_quality"] = signal_evidence["quality"]
+                    recovery["signal_evidence"] = signal_evidence
+                elif recovery is not None and recovery.get("classification_active") and config.get("nonblocking_signal_recovery"):
+                    classify_events(events,previous_recovery,recovery)
+                history_plan = None
+                history_candidates = []
+                if recovery is not None and config.get("nonblocking_history_replay"):
+                    if recovery.get("classification_active"):
+                        history_candidates = queue_historical(events,previous_recovery,recovery)
+                        events = [e for e in events if not e.get("backfill")]
+                    if recovery.get("pending_replay"):
+                        try:
+                            history_plan, reason = replay_plan(bars,instrument,timeframe,fetch_now,
+                                latest_processed,version,previous_recovery,recovery)
+                            if history_plan is None:
+                                recovery["replay_status"] = {"complete":False,"reason":reason}
+                        except (ValueError,RuntimeError,OSError) as exc:
+                            recovery["replay_status"] = {"complete":False,"reason":str(exc)[:500]}
                 current_structure = snapshot(bars.loc[latest_processed, "close"], calculated.loc[latest_processed])
                 current_structure["freshness"] = freshness
+                if recovery is not None:
+                    current_structure["recovery"] = recovery
                 evidence = (history_evidence(bars, calculated, readiness, latest_processed,
                             config.get("bars", 5000)) if dependency_policy else None)
                 if evidence is not None:
@@ -285,8 +351,11 @@ def run(config, *, mode="dry-run", since=None, selected=None, limit=None,
                     ticker_batches[ticker][timeframe] = {
                         "bars": observation_batch(bars, calculated, instrument, timeframe,
                                                   confirmations, fetch_now),
-                        "error": freshness["status"] == "stale_tail", "coverage": freshness}
-                frames[instrument["id"], timeframe] = bars
+                        "error": freshness["status"] == "stale_tail" or bool(freshness.get("historical_gap")),
+                        "structure_allowed": bool(recovery is not None and freshness.get("historical_gap")),
+                        "coverage": freshness}
+                if not freshness.get("historical_gap"):
+                    frames[instrument["id"], timeframe] = bars
                 report["events"].extend(events)
                 stream = {"stream": key, "status": "fetched_and_computed", "bars": len(bars),
                           "fetch_seconds": round(fetch_seconds, 3),
@@ -321,7 +390,9 @@ def run(config, *, mode="dry-run", since=None, selected=None, limit=None,
                 if status_store is not None:
                     live_streams.append({"key": key, "page": status_page,
                                          "through": latest_processed, "events": events,
-                                         "structure": current_structure})
+                                         "structure": current_structure,
+                                         "instrument":instrument,"timeframe":timeframe,"ticker":ticker,
+                                         "history_plan":history_plan,"history_candidates":history_candidates})
             except InsufficientHistoryWarning as exc:
                 if engine_enabled:
                     ticker_batches[ticker][timeframe] = {"error": True, "coverage": freshness or {
@@ -410,6 +481,40 @@ def run(config, *, mode="dry-run", since=None, selected=None, limit=None,
                         report["errors"].append({"stream": skipped["key"], "kind": "status_write",
                                                  "error": f"Status write failed: {status_exc}"})
                 break
+        # Commit every current structure first. Historical repairs have their
+        # own bounded write budget and retry ledger; a failure here cannot
+        # roll back the already committed live observations.
+        if not delivery_failed and config.get("nonblocking_history_replay"):
+            budget = int(config.get("historical_write_budget",50))
+            for item in live_streams:
+                recovery = item["structure"].get("recovery")
+                if recovery is None:
+                    continue
+                if budget>0 and (item["history_plan"] or item["history_candidates"]):
+                    try:
+                        at = pd.Timestamp(datetime.now(timezone.utc)).isoformat()
+                        plan = item["history_plan"]
+                        if plan is not None:
+                            result = client.reconcile_history(plan,item["instrument"],item["timeframe"],
+                                version,at,max_mutations=budget)
+                            budget -= sum(result["counts"].values())
+                            finish_replay(recovery,item["structure"]["freshness"],result,at)
+                        for event in item["history_candidates"]:
+                            if budget<=0:
+                                break
+                            client.append(event)
+                            historical_written(recovery,event["event_id"])
+                            budget -= 1
+                        status_store.live_success(item["page"],item["through"],
+                            pd.Timestamp(datetime.now(timezone.utc)),structure=item["structure"])
+                    except (ValueError,RuntimeError,OSError) as exc:
+                        report["warnings"].append({"stream":item["key"],"kind":"historical_replay_pending",
+                                                   "warning":str(exc)[:500]})
+                if engine_enabled:
+                    batch = ticker_batches[item["ticker"]][item["timeframe"]]
+                    batch["historical_revisions"] = recovery.get("replay_journal",[])
+                    batch["error"] = (batch["coverage"]["status"] == "stale_tail" or
+                                      bool(batch["coverage"].get("historical_gap")))
     elif client and mode != "dry-run":
         for event in report["events"]:
             try:
@@ -474,7 +579,8 @@ def run(config, *, mode="dry-run", since=None, selected=None, limit=None,
                               membership=config.get("theme_membership"),
                               exposure=config.get("exposure_groups"),
                               operational_errors=operational_errors, coverage=coverage,
-                              signal_report=True, instruments=config["instruments"])
+                              signal_report=True, instruments=config["instruments"],
+                              include_corrections=bool(config.get("historical_correction_reporting")))
                 report['packet_diagnostics'] = packet_diagnostics(data)
                 packet_phase = 'publish'
                 publish_packet(client, engine_config["report_page"], data)
