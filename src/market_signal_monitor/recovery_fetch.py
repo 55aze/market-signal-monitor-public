@@ -21,6 +21,8 @@ def deep_fetch_request(previous, bars, instrument, timeframe, now,
     estimate = len(expected) if expected is not None else int(
         (pd.Timestamp(now)-oldest)/pd.Timedelta(minutes=30))
     requested = min(int(max_bars),max(int(default_bars)+1,estimate+int(default_bars)))
+    if requested <= int(default_bars):
+        return None
     return {"at":pd.Timestamp(now).isoformat(), "oldest":oldest.isoformat(),
             "requested_bars":requested, "result":"pending"}
 
@@ -34,7 +36,8 @@ def deeper_fetch(fetcher, bars, instrument, timeframe, now, attempt, native_fetc
         else:
             extra = fetcher(instrument,timeframe,attempt["requested_bars"])
         if (extra.empty or not extra.index.is_unique or not extra.index.is_monotonic_increasing
-                or extra.index[-1] < bars.index[-1] or extra.index[0] >= bars.index[0]):
+                or extra.index[-1] < bars.index[-1] or extra.index[-1] > pd.Timestamp(now)
+                or extra.index[0] >= bars.index[0] or not bars.index.isin(extra.index).all()):
             raise ValueError("deeper response does not extend current native history")
         # Validate the deeper response before replacing the already available
         # live data. Native source/session identity is unchanged.
