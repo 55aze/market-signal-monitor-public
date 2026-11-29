@@ -8,7 +8,7 @@ import pandas as pd
 
 
 def fingerprints(bars, latest, max_bars=5000):
-    columns = [c for c in ("open","high","low","close","volume") if c in bars]
+    columns = [c for c in ("open","high","low","close") if c in bars]
     confirmed = bars.loc[bars.index <= latest, columns].tail(max_bars)
     result = {}
     for at, values in zip(confirmed.index, confirmed.to_numpy(dtype=float)):
