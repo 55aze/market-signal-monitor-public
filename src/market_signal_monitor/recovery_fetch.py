@@ -7,6 +7,8 @@ from .freshness import _expected
 def deep_fetch_request(previous, bars, instrument, timeframe, now,
                        default_bars, max_bars=12000, retry_hours=6):
     candidates = list(previous.get("open_gaps", {}))+list(previous.get("pending_replay", []))
+    if previous.get("historical_catchup_start"):
+        candidates.append(previous["historical_catchup_start"])
     if not candidates:
         return None
     oldest = min(pd.Timestamp(x) for x in candidates)
