@@ -59,7 +59,7 @@ def _process_ticker(state, batches, events, now, rules=None):
         # Descriptive snapshots are independent of lifecycle replay. A sibling
         # error or late dominant signal must not freeze healthy TF structures.
         rows = batch.get('bars', [])
-        if rows and not batch.get('error'):
+        if rows and (not batch.get('error') or batch.get('structure_allowed')):
             last = rows[-1]
             old = s.get('structures', {}).get(tf, {}).get('timestamp')
             if old is None or stamp(last['timestamp']) >= stamp(old):
