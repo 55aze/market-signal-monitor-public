@@ -20,6 +20,7 @@ from .freshness import assess_freshness, gap_error, scan_due
 from .history import POLICY, dependency_masks, history_evidence
 from .recovery import reconcile
 from .recovery_signals import recovery_events
+from .recovery_fetch import deep_fetch_request, deeper_fetch
 
 
 class InsufficientHistoryWarning(RuntimeError):
@@ -197,6 +198,7 @@ def run(config, *, mode="dry-run", since=None, selected=None, limit=None,
               "status": "running", "streams": [], "events": [], "created": 0, "existing": 0,
               "warnings": initial_warnings, "errors": []}
     frames, live_streams = {}, []
+    deep_recovery_budget = 1  # bounded extra provider fetch across the whole run
     version = indicator_version(config["pine_sha256"])
     for instrument in instruments:
         for timeframe in instrument.get("timeframes", config["timeframes"]):
@@ -205,10 +207,14 @@ def run(config, *, mode="dry-run", since=None, selected=None, limit=None,
             status_page = previous_through = freshness = recovery = None
             recovery_enabled = bool(config.get('nonblocking_gap_recovery') and timeframe == '30m'
                                     and mode == 'live' and hasattr(status_store, 'load_recovery'))
+            previous_recovery = {}
+            deep_attempt = None
             phase = "status_read"
             try:
                 if status_store is not None:
                     status_page, previous_through = status_store.load_live(key)
+                    if recovery_enabled:
+                        previous_recovery = status_store.load_recovery(status_page)
                     if (mode == "live" and config.get("schedule_by_close", False)
                             and not scan_due(instrument, timeframe, previous_through, now)):
                         report["streams"].append({"stream": key, "status": "skipped_not_due",
@@ -222,6 +228,18 @@ def run(config, *, mode="dry-run", since=None, selected=None, limit=None,
                 fetch_seconds = time.monotonic() - fetch_started
                 if bars.empty:
                     raise InsufficientHistoryWarning("Provider returned no bars")
+                if recovery_enabled and deep_recovery_budget and has_close_policy(instrument):
+                    try:
+                        deep_attempt = deep_fetch_request(previous_recovery, bars, instrument,
+                            timeframe, pd.Timestamp(datetime.now(timezone.utc)), config.get("bars", 5000),
+                            max_bars=config.get("gap_recovery_max_bars", 12000))
+                    except (ValueError, RuntimeError, OSError) as exc:
+                        report["warnings"].append({"stream":key,"kind":"historical_retry_unavailable",
+                                                   "warning":str(exc)[:500]})
+                    if deep_attempt:
+                        deep_recovery_budget -= 1
+                        bars, deep_attempt = deeper_fetch(fetcher, bars, instrument, timeframe,
+                            pd.Timestamp(datetime.now(timezone.utc)), deep_attempt, native_fetcher=fetch_worker)
                 phase = "bar_validation"
                 bars, excluded_open = _exclude_spx_early_close_artifact(bars, instrument, timeframe)
                 if excluded_open is not None:
@@ -255,13 +273,15 @@ def run(config, *, mode="dry-run", since=None, selected=None, limit=None,
                         raise RuntimeError("Durable live checkpoint is absent from fetched history; gap cannot be ruled out")
 
                 phase = "data_gap"
-                previous_recovery = {}
                 if recovery_enabled:
-                    previous_recovery = status_store.load_recovery(status_page)
                     freshness, recovery = reconcile(
                         bars.index, instrument, timeframe, fetch_now, latest_processed,
                         previous_through, previous=previous_recovery,
                         enabled=close_policy)
+                    if deep_attempt:
+                        recovery["deep_attempt"] = deep_attempt
+                    elif previous_recovery.get("deep_attempt"):
+                        recovery["deep_attempt"] = previous_recovery["deep_attempt"]
                     if freshness.get("historical_gap"):
                         report["warnings"].append({
                             "stream": key, "kind": "data_gap",
