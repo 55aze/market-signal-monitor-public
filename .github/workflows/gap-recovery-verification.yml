@@ -22,7 +22,7 @@ jobs:
       - run: python -m pip install -e . -r requirements-tv.txt
       - name: Full regression suite
         run: python -m unittest discover -s tests -v
-      - name: Native DXY read-only replay
+      - name: Native five-stream read-only replay
         run: |
           python - <<'PY'
           import json
@@ -31,30 +31,46 @@ jobs:
           class NoWrites:
               def preflight(self): pass
               def append(self, event): return False
+          checkpoints={
+              'DXY':'2026-10-23T20:30Z',
+              'BRENT':'2026-11-25T22:30Z',
+              'XAUUSD':'2026-11-26T19:00Z',
+              'US10Y':'2026-11-27T19:30Z',
+              'US30Y':'2026-11-27T19:00Z',
+          }
           class MemoryStatus:
-              def __init__(self): self.saved=None; self.errors=[]
+              def __init__(self): self.saved={}; self.errors=[]
               def preflight(self): pass
-              def load_live(self, key): return key,pd.Timestamp('2026-10-23T20:30Z')
-              def load_recovery(self, page): return {}
-              def live_attempt(self, page, at): pass
-              def live_failure(self, page, status, error, at): self.errors.append(str(error))
-              def live_success(self,page,through,at,structure=None): self.saved=structure
+              def load_live(self,key): return key,pd.Timestamp(checkpoints[key.split(':')[0]])
+              def load_recovery(self,page): return {}
+              def live_attempt(self,page,at): pass
+              def live_failure(self,page,status,error,at): self.errors.append([page,str(error)])
+              def live_success(self,page,through,at,structure=None): self.saved[page]=structure
           config=json.load(open('config/universe.example.json'))
-          config['instruments']=[i for i in config['instruments'] if i['id']=='DXY']
-          assert len(config['instruments'])==1
-          config['instruments'][0]['timeframes']=['30m']
+          config['instruments']=[i for i in config['instruments'] if i['id'] in checkpoints]
+          assert len(config['instruments'])==5
+          for instrument in config['instruments']: instrument['timeframes']=['30m']
           config['timeframes']=['30m']
           config['nonblocking_gap_recovery']=True
+          config['nonblocking_signal_recovery']=True
           config['ticker_engine']={'enabled':False}
           store=MemoryStatus()
           report=run(config,mode='live',since='2026-10-23T20:30Z',
                      client=NoWrites(),status_store=store)
-          assert not report['errors'], report['errors']
-          assert store.saved is not None, store.errors
-          recovery=store.saved['recovery']
-          freshness=store.saved['freshness']
-          print(json.dumps({k:recovery[k] for k in ('expected_through','available_through',
-               'processed_through','continuous_through','open_gaps','pending_replay','history_unverified')}))
-          print(json.dumps({k:freshness[k] for k in ('status','structure_quality','signal_quality')}))
-          assert pd.Timestamp(recovery['processed_through']) > pd.Timestamp('2026-10-23T20:30Z')
+          print(json.dumps({'errors':report['errors'],'status_failures':store.errors}))
+          for page,structure in store.saved.items():
+              recovery=structure['recovery']
+              freshness=structure['freshness']
+              print('RECOVERY_RESULT '+json.dumps(dict(stream=page,
+                  **{k:recovery[k] for k in ('expected_through','available_through',
+                  'processed_through','continuous_through','pending_replay','history_unverified')},
+                  open_gaps=sorted(recovery['open_gaps']),
+                  signal_evidence=recovery.get('signal_evidence'),
+                  **{k:freshness[k] for k in ('status','structure_quality','signal_quality')})))
+          assert not report['errors'],report['errors']
+          assert len(store.saved)==5,store.errors
+          for page,structure in store.saved.items():
+              assert pd.Timestamp(structure['recovery']['processed_through']) > pd.Timestamp(checkpoints[page.split(':')[0]])
+          dxy=store.saved['DXY:30m']['recovery'].get('signal_evidence',{})
+          assert all(dxy.get('ready',{}).get(k) for k in ('DXDX','DBJGXC')),dxy
           PY
