@@ -116,7 +116,8 @@ def revision_summaries(event,reported=False):
             observed_at=item["observed_at"],state=item["state"],event_id=event["event_id"],
             ticker=event["ticker"],timeframe=event["timeframe"],signal=event["signal"],
             bar_at=event["timestamp"],confirmation_at=data.get("confirmation_at"),
-            price=data.get("price"),previous_price=(item.get("before") or {}).get("price"),
+            price=data.get("price") if item["state"]=="active" else None,
+            previous_price=(item.get("before") or {}).get("price"),
             value_unit=event.get("value_unit","Price"),
             notice_required=item["kind"]!="discovered" and (reported or not event["backfill"])))
     return result
@@ -128,7 +129,8 @@ def queue_historical(events,previous,recovery):
     written = set(previous.get("historical_written_ids",[]))
     candidates = []
     for event in events:
-        if not event.get("backfill") or event["event_id"] in written:
+        if (not event.get("backfill") or event["event_id"] in written
+                or event["event_id"] in previous.get("historical_resolved_ids",{})):
             continue
         pending[event["event_id"]] = event["timestamp"]
         candidates.append(event)
@@ -155,6 +157,16 @@ def finish_replay(recovery,freshness,result,now):
     if not result["complete"]:
         return
     recovery["pending_replay"] = []
+    # A completed canonical replay resolves even candidates which disappeared
+    # before their initial historical write. Do not keep an impossible queue.
+    pending = recovery.get("pending_history_ids",{})
+    resolved = dict(recovery.get("historical_resolved_ids",{}))
+    for eid,at in list(pending.items()):
+        if pd.Timestamp(result["start"])<=pd.Timestamp(at)<=pd.Timestamp(result["end"]):
+            resolved[eid] = {"at":at,"reason":"canonical_replay_completed","checked_at":now}
+            pending.pop(eid)
+    recovery["historical_resolved_ids"] = resolved
+    recovery["historical_catchup_start"] = min(pending.values()) if pending else None
     recovery["historical_reconciled_through"] = result["end"]
     latest = pd.Timestamp(recovery["processed_through"])
     interior = any(pd.Timestamp(at)<=latest for at in recovery["open_gaps"])
