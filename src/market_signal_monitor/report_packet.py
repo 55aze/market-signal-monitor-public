@@ -126,7 +126,8 @@ def _report_line(event):
         return (f"{event['ticker']} · {event.get('origin_tf', 'unknown')} "
                 f"{event.get('signal', 'unknown')} · {event.get('price')} "
                 f"{event.get('value_unit', 'Price')} · bar_at={event.get('bar_at')} · "
-                f"confirmed_at={event.get('confirmed_at')}")
+                f"confirmed_at={event.get('confirmed_at')}"
+                + (f" · data_quality={event['data_quality']}" if event.get('data_quality') else ""))
     change = f"{event['from']} → {event['to']}" if 'from' in event and 'to' in event else ''
     return (f"{event['ticker']} · {event['kind']} {change} · "
             f"{event.get('origin_tf', '')} {event.get('direction', '')} · at={event['at']} · "
@@ -158,7 +159,9 @@ def packet(states, *, now, since, membership=None, exposure=None,
             data['internal_record_count'] = sum(e['kind'] != 'RAW_SIGNAL' for s in states for e in s['pending'])
             data['report_items'] = [{**item, **{k:e.get(k) for k in (
                 'ticker', 'origin_tf', 'signal', 'price', 'value_unit', 'bar_at',
-                'confirmed_at', 'market_timezone')}} for item, e in zip(data['report_items'], events[:count])]
+                'confirmed_at', 'market_timezone')}
+                , **{k:e[k] for k in ('data_quality','historical_gap_present') if k in e}}
+                for item, e in zip(data['report_items'], events[:count])]
             data['affected_states'] = []
             data['themes'] = []
             data['coverage_snapshot'] = {}
