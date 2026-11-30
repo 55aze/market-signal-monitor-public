@@ -121,13 +121,13 @@ def packet_diagnostics(data, limit=MAX_PACKET_CHARS):
                 remaining=data.get('batch', {}).get('remaining', 0))
 
 
-def _report_line(event):
+def _report_line(event, *, inline_quality=True):
     if event['kind'] == 'RAW_SIGNAL':
         return (f"{event['ticker']} · {event.get('origin_tf', 'unknown')} "
                 f"{event.get('signal', 'unknown')} · {event.get('price')} "
                 f"{event.get('value_unit', 'Price')} · bar_at={event.get('bar_at')} · "
                 f"confirmed_at={event.get('confirmed_at')}"
-                + (f" · data_quality={event['data_quality']}" if event.get('data_quality') else ""))
+                + (f" · data_quality={event['data_quality']}" if inline_quality and event.get('data_quality') else ""))
     if event['kind']=='HISTORICAL_CORRECTION':
         return (f"HISTORICAL CORRECTION · {event['ticker']} · {event['origin_tf']} · "
                 f"{event['signal']} · {event['revision_kind']} · "
@@ -159,7 +159,7 @@ def packet(states, *, now, since, membership=None, exposure=None,
         if events and count == 0:
             break
         data = _packet(states, events[:count], now=now, since=since,
-                       membership=membership, exposure=exposure)
+                       membership=membership, exposure=exposure, inline_quality=not signal_report)
         if signal_report:
             data['presentation'] = ('signals-and-current-structure-v2' if include_corrections
                                     else 'signals-and-current-structure-v1')
@@ -192,7 +192,7 @@ def packet(states, *, now, since, membership=None, exposure=None,
     raise PacketBudgetError(data, max_chars)
 
 
-def _packet(states, events, *, now, since, membership=None, exposure=None):
+def _packet(states, events, *, now, since, membership=None, exposure=None, inline_quality=True):
     material = [e for e in events if e['kind'] != 'RAW_SIGNAL']
     # Full snapshots and lineage remain in Engine State. The reporter needs
     # deterministic item lines and compact current context, not duplicate events.
@@ -206,7 +206,7 @@ def _packet(states, events, *, now, since, membership=None, exposure=None):
         if any(t['theme'] in (membership or {}).get(ticker, []) for ticker in affected)]
     ids = [e['id'] for e in events]
     return dict(version=2, as_of=now, packet_id=identity('packet', sorted(ids)),
-        report_items=[{'id': e['id'], 'kind': e['kind'], 'line': _report_line(e)} for e in events],
+        report_items=[{'id': e['id'], 'kind': e['kind'], 'line': _report_line(e, inline_quality=inline_quality)} for e in events],
         acknowledgement_ids=ids,
         coverage_snapshot={s['ticker']:_report_coverage(s.get('coverage', {})) for s in context},
         should_report=bool(events),
