@@ -1,0 +1,19 @@
+name: Checkpoint verifier regression
+on:
+  pull_request:
+    paths:
+      - 'scripts/verify_live_run.py'
+      - 'tests/test_verify_live_run.py'
+      - '.github/workflows/checkpoint-verifier.yml'
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -e .
+      - run: python -m unittest discover -s tests -p 'test_verify_live_run.py' -v
