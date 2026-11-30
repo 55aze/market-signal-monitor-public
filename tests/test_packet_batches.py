@@ -76,6 +76,24 @@ class PacketBatchTests(unittest.TestCase):
         self.assertNotIn('chronology', bottom)
         self.assertEqual(states, original)
 
+    def test_raw_signal_quality_stays_structured_and_matches_live_reporter(self):
+        from scripts.reporter_delivery import GateError, validate_packet
+        states = states_with_backlog(2)
+        raw = states[0]['pending'][0]
+        raw.update(ticker='DXY', data_quality='observed_suffix_seed_agreement',
+                   historical_gap_present=True)
+        result = packet(states, now=NOW, since=SINCE, signal_report=True)
+        item = result['report_items'][0]
+        self.assertEqual(item['id'], raw['id'])
+        self.assertEqual(item['data_quality'], raw['data_quality'])
+        self.assertTrue(item['historical_gap_present'])
+        self.assertTrue(item['line'].endswith('confirmed_at=' + raw['confirmed_at']))
+        self.assertEqual(validate_packet(result, NOW), result)
+        invalid = copy.deepcopy(result)
+        invalid['report_items'][0]['line'] += ' · data_quality=' + raw['data_quality']
+        with self.assertRaisesRegex(GateError, 'invalid item line'):
+            validate_packet(invalid, NOW)
+
     def test_oldest_first_retry_and_ack_drain_every_item_once(self):
         states = states_with_backlog()
         original = copy.deepcopy(states)
