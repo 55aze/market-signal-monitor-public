@@ -123,11 +123,12 @@ def packet_diagnostics(data, limit=MAX_PACKET_CHARS):
 
 def _report_line(event):
     if event['kind'] == 'RAW_SIGNAL':
+        # delivery-v3 parses this exact wire format. Quality remains in the
+        # structured item fields, including when rebuilding an older outbox.
         return (f"{event['ticker']} · {event.get('origin_tf', 'unknown')} "
                 f"{event.get('signal', 'unknown')} · {event.get('price')} "
                 f"{event.get('value_unit', 'Price')} · bar_at={event.get('bar_at')} · "
-                f"confirmed_at={event.get('confirmed_at')}"
-                + (f" · data_quality={event['data_quality']}" if event.get('data_quality') else ""))
+                f"confirmed_at={event.get('confirmed_at')}")
     if event['kind']=='HISTORICAL_CORRECTION':
         return (f"HISTORICAL CORRECTION · {event['ticker']} · {event['origin_tf']} · "
                 f"{event['signal']} · {event['revision_kind']} · "
