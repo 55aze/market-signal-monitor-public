@@ -229,6 +229,74 @@ class LiveGuardTests(unittest.TestCase):
         self.assertEqual(result['status'],'SILENT');self.assertFalse(result['notify'])
         self.assertEqual(set(result['unknown_ids']),set(self.old_ids));self.assertIsNone(result['ack_receipt'])
 
+    def closed_read(self):
+        read=self.envelope()
+        read['automations'][0]['run_details']['last_run'].update(
+            id='fixture-closed-legacy',started_at='2026-10-31T03:00:00Z',recorded_status='no_update')
+        return read
+
+    def test_null_bootstrap_uses_accounted_snapshot_not_fabricated_prior(self):
+        delivered=gate.compact({**gate.make_receipt(gate.loads(OLD)['item_ids']+self.old_ids),
+            'delivered_at':None,'delivery_evidence':'prior_complete_report'})
+        registry=bridge.initialize_accounted(AUTO,DEST,self.old_packet,delivered,self.q,self.closed_read(),NOW)
+        self.assertIsNone(registry['baseline_result'])
+        self.assertEqual(registry['quarantine'],self.q)
+        self.assertEqual(registry['accounted_baseline']['value']['provider_read'],self.closed_read())
+        bridge.validate_registry(registry)
+        self.store=CASStore(registry)
+        result=self.live(delivered=delivered)
+        self.assertEqual(result['item_ids'],[self.new_id]);self.assertIsNone(result['ack_receipt'])
+
+    def test_accounted_bootstrap_preserves_unknown_as_quarantine_never_ack(self):
+        quarantine=self.q+[gate.make_receipt(self.old_ids)]
+        registry=bridge.initialize_accounted(AUTO,DEST,self.old_packet,OLD,quarantine,self.closed_read(),NOW)
+        self.assertEqual(registry['baseline_receipt'],gate.loads(OLD))
+        self.store=CASStore(registry)
+        result=self.live()
+        self.assertEqual(result['item_ids'],[self.new_id]);self.assertIsNone(result['ack_receipt'])
+        self.assertTrue(set(self.old_ids)<=set(result['quarantine_ids']))
+
+    def test_null_bootstrap_rejects_unaccounted_or_bounded_outbox(self):
+        with self.assertRaisesRegex(gate.GateError,'unaccounted'):
+            bridge.initialize_accounted(AUTO,DEST,self.old_packet,OLD,self.q,self.closed_read(),NOW)
+        bounded=deepcopy(self.old_packet)
+        bounded['batch']['remaining']=1;bounded['batch']['total_pending']+=1
+        with self.assertRaisesRegex(gate.GateError,'bounded outbox'):
+            bridge.initialize_accounted(AUTO,DEST,bounded,OLD,self.q+[gate.make_receipt(self.old_ids)],self.closed_read(),NOW)
+
+    def test_null_bootstrap_requires_successful_scoped_closed_source_and_retains_baseline(self):
+        q=self.q+[gate.make_receipt(self.old_ids)]
+        for changed in ('running','wrong-destination','missing-result'):
+            read=self.closed_read()
+            if changed=='running':read['automations'][0]['run_details']['last_run']['recorded_status']='in_progress'
+            if changed=='wrong-destination':read['automations'][0]['conversation_id']='other'
+            if changed=='missing-result':del read['automations'][0]['run_details']['latest_result']
+            with self.assertRaises(gate.GateError):
+                bridge.initialize_accounted(AUTO,DEST,self.old_packet,OLD,q,read,NOW)
+        registry=bridge.initialize_accounted(AUTO,DEST,self.old_packet,OLD,q,self.closed_read(),NOW)
+        registry['quarantine']=self.q
+        with self.assertRaisesRegex(gate.GateError,'cannot be removed'):
+            bridge.validate_registry(registry)
+        registry['quarantine']=q;registry['accounted_baseline']['value']['packet']['batch']['remaining']=1
+        with self.assertRaisesRegex(gate.GateError,'snapshot missing/changed'):
+            bridge.validate_registry(registry)
+
+    def test_accounted_bootstrap_cli_saves_real_null_without_fake_result(self):
+        d=self.root/'bootstrap';d.mkdir()
+        for name,value in [('packet',self.old_packet),('quarantine',self.q+[gate.make_receipt(self.old_ids)]),
+                           ('provider-read',self.closed_read())]:
+            (d/name).write_text(gate.compact(value))
+        (d/'delivered').write_text(OLD)
+        args=[sys.executable,'-B',str(ROOT/'scripts/reporter_bridge.py'),'init-accounted',
+            '--automation-id',AUTO,'--destination',DEST,'--packet',str(d/'packet'),
+            '--quarantine',str(d/'quarantine'),'--provider-read',str(d/'provider-read'),
+            '--delivered',str(d/'delivered'),'--now',NOW,'--out',str(d/'registry')]
+        run=subprocess.run(args,capture_output=True,text=True,check=True)
+        registry=gate.loads((d/'registry').read_text());bridge.validate_registry(registry)
+        self.assertIsNone(registry['baseline_result'])
+        self.assertEqual(registry['baseline_receipt'],gate.loads(OLD))
+        self.assertNotIn('DIVIDEND100',run.stdout)
+
     def test_live_requirements_cold_read_is_bounded(self):
         actual=self.dispatched_old()
         result=self.live(self.envelope(actual),command='live-requirements')

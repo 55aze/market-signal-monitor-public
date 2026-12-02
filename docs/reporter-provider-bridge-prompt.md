@@ -64,7 +64,11 @@ previous bytes/pins. Exact file digests are in `config/reporter-bridge-pins.json
 at the same reviewed commit. `reporter_dispatch.py` is imported for canonical encoding
 and stable identity only; its handoff-only mode is not used.
 
-Run `init` with the actual already-read baseline provider result, valid persisted
+If the native read explicitly returns null after a closed run, the
+[accounted-outbox bootstrap](reporter-durable-production-patch.md#bootstrap-without-waiting-for-another-market-signal)
+can initialize without inventing prior evidence or waiting for a new signal.
+It requires a fresh complete outbox fully covered by receipts/quarantine.
+Otherwise run `init` with the actual already-read baseline provider result, valid persisted
 receipt, exact quarantine, configured automation/destination and verified current
 run ID. The output is a private local file. Upload it once using Library create,
 apply returned identity, and pin its actual `library_file_id` in the existing

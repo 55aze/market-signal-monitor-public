@@ -77,7 +77,18 @@ def validate_registry(registry):
     gate.item_ids(registry['baseline_delivered_ids'])
     baseline = gate.persisted_receipt(gate.compact(registry['baseline_receipt']), registry['cutover_at'])
     check(baseline['item_ids'] == registry['baseline_delivered_ids'], 'baseline receipt differs')
-    source(registry['baseline_result'], registry['cutover_at'], None)
+    if registry['baseline_result'] is None:
+        snapshot = registry.get('accounted_baseline')
+        check(isinstance(snapshot, dict) and snapshot.get('sha256') == sha(encoded(snapshot.get('value'))),
+              'accounted bootstrap snapshot missing/changed')
+        value = snapshot['value']
+        validate_accounted_baseline(registry['automation_id'], registry['destination'],
+            value['packet'], gate.compact(registry['baseline_receipt']), value['quarantine'],
+            value['provider_read'], registry['cutover_at'])
+        check(all(q in registry['quarantine'] for q in value['quarantine']),
+              'bootstrap quarantine cannot be removed')
+    else:
+        source(registry['baseline_result'], registry['cutover_at'], None)
     owner = set()
     for did, claim in registry['claims'].items():
         ids = gate.item_ids(claim['item_ids'], nonempty=True)
@@ -241,6 +252,52 @@ def required_evidence(packet, delivered, registry, result, now, current_run_id):
 
 
 
+def automation_read(provider_read, automation_id):
+    check(isinstance(provider_read, dict) and not provider_read.get('isError') and
+          provider_read.get('status') != 'ERROR', 'automation read failed', 'SOURCE_READ_FAILED')
+    entries = provider_read.get('automations')
+    check(isinstance(entries, list) and len(entries) == 1, 'one exact automation read required', 'SOURCE_READ_FAILED')
+    task = entries[0]
+    check(isinstance(task, dict) and task.get('id') == automation_id,
+          'automation scope differs', 'SOURCE_READ_FAILED')
+    details = task.get('run_details')
+    check(isinstance(details, dict) and 'latest_result' in details,
+          'provider result field unavailable', 'SOURCE_READ_FAILED')
+    return task, details
+
+
+def validate_accounted_baseline(automation_id, destination, packet, delivered, quarantine, provider_read, now):
+    """Explicit null is bootstrap-safe only when the FULL outbox is accounted for."""
+    task, details = automation_read(provider_read, automation_id)
+    check(task.get('conversation_id') == destination and bool(destination),
+          'bootstrap destination differs', 'SOURCE_READ_FAILED')
+    check(details['latest_result'] is None, 'use normal init for an available prior result')
+    last = details.get('last_run')
+    check(isinstance(last, dict) and isinstance(last.get('id'), str) and bool(last['id']) and
+          last.get('recorded_status') in {'completed', 'no_update'},
+          'bootstrap requires a recorded closed legacy run', 'SOURCE_READ_FAILED')
+    check(gate.instant(last.get('started_at')) < gate.instant(now), 'bootstrap run is not prior', 'SOURCE_READ_FAILED')
+    gate.validate_packet(packet, now)
+    check(packet['batch']['remaining'] == 0, 'bounded outbox cannot establish cutover coverage')
+    receipt = gate.persisted_receipt(delivered, now)
+    check(receipt is not None and bool(receipt['item_ids']), 'established receipt required', 'RECEIPT_READ_FAILED')
+    q = [gate.visible_receipt(x) for x in quarantine]
+    known = set(receipt['item_ids']) | {i for claim in q for i in claim['item_ids']}
+    check(set(packet['acknowledgement_ids']) <= known, 'unaccounted pending IDs prevent cutover')
+    return receipt, q
+
+
+def initialize_accounted(automation_id, destination, packet, delivered, quarantine, provider_read, now):
+    receipt, q = validate_accounted_baseline(automation_id, destination, packet, delivered,
+                                           quarantine, provider_read, now)
+    value = {'packet': {k:deepcopy(packet[k]) for k in gate.DELIVERY_KEYS},
+             'quarantine': deepcopy(q), 'provider_read': deepcopy(provider_read)}
+    return dict(schema=SCHEMA, automation_id=automation_id, destination=destination,
+                cutover_at=now, baseline_result=None, accounted_baseline={'value':value,'sha256':sha(encoded(value))},
+                baseline_delivered_ids=receipt['item_ids'][:], baseline_receipt=deepcopy(receipt),
+                quarantine=q, claims={}, captures=[])
+
+
 def live_inputs(provider_read, registry_raw, registry_ref, automation_id, destination,
                 registry_library_id, now, current_run_id):
     """Production read boundary; pass original tool payloads, never a success stub.
@@ -249,18 +306,9 @@ def live_inputs(provider_read, registry_raw, registry_ref, automation_id, destin
     absent, wrong-scope or truncated read is not that state. Durable reservations
     make an explicit null safe after verified cutover; no legacy fallback exists.
     """
-    check(isinstance(provider_read, dict) and not provider_read.get('isError') and
-          provider_read.get('status') != 'ERROR', 'automation read failed', 'SOURCE_READ_FAILED')
-    entries = provider_read.get('automations')
-    check(isinstance(entries, list) and len(entries) == 1, 'one exact automation read required', 'SOURCE_READ_FAILED')
-    task = entries[0]
-    check(isinstance(task, dict) and task.get('id') == automation_id,
-          'automation scope differs', 'SOURCE_READ_FAILED')
+    task, details = automation_read(provider_read, automation_id)
     check(isinstance(current_run_id, str) and bool(current_run_id),
           'actual current run ID required', 'SOURCE_READ_FAILED')
-    details = task.get('run_details')
-    check(isinstance(details, dict) and 'latest_result' in details,
-          'provider result field unavailable', 'SOURCE_READ_FAILED')
     running = details.get('last_run')
     check(isinstance(running, dict) and running.get('id') == current_run_id,
           'current execution is not the recorded run', 'SOURCE_READ_FAILED')
@@ -359,7 +407,7 @@ def release(before, candidate, actual, write_result, expected_version, library_f
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('command', choices=['init', 'requirements', 'plan', 'live-requirements', 'live-plan', 'prepare', 'reserve', 'release'])
+    p.add_argument('command', choices=['init', 'init-accounted', 'requirements', 'plan', 'live-requirements', 'live-plan', 'prepare', 'reserve', 'release'])
     for key in ['registry', 'packet', 'delivered', 'quarantine', 'provider-result', 'decision', 'body',
                 'rendered-ids', 'assets', 'manifest', 'manifest-ref', 'candidate', 'actual', 'write-result',
                 'provider-read', 'registry-ref', 'out']:
@@ -386,6 +434,9 @@ def main(argv=None):
         if a.command == 'init':
             out = initialize(a.automation_id, a.destination, raw(a.delivered).decode(), read(a.quarantine),
                              read(a.provider_result), a.now, a.run_id)
+        elif a.command == 'init-accounted':
+            out = initialize_accounted(a.automation_id, a.destination, read(a.packet),
+                raw(a.delivered).decode(), read(a.quarantine), read(a.provider_read), a.now)
         elif a.command in {'live-requirements', 'live-plan'}:
             registry, result, version = live_inputs(read(a.provider_read), raw(a.registry),
                 read(a.registry_ref), a.automation_id, a.destination, a.library_file_id, a.now, a.run_id)

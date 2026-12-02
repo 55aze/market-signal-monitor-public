@@ -28,6 +28,34 @@ confirms the old events normally. Captured results survive pointer replacement,
 and a committed acknowledgement with a lost response does not cause another send.
 Existing healthy v3 proof parsing remains unchanged and is covered by regression.
 
+## Bootstrap without waiting for another market signal
+
+Use existing `init` when a complete real baseline result is available and its
+IDs have already been acknowledged. If a successful native read explicitly has
+`latest_result: null`, `init-accounted` provides a narrow alternative. It requires:
+a correctly scoped task/conversation, a recorded closed prior run (`completed`
+or `no_update`), a fresh fully validated Packet with `remaining == 0`, and every
+pending ID already in the actual persisted receipt or the unchanged quarantine.
+It rejects any unaccounted ID or truncated/bounded outbox. Independently verify
+that no old-format writer is still in flight at cutover; a six-hour schedule is
+not that proof.
+
+```sh
+python reporter_bridge.py init-accounted \
+  --automation-id "$AUTOMATION" --destination "$DESTINATION" \
+  --packet packet.json --delivered delivered.txt --quarantine quarantine.json \
+  --provider-read provider-read.json --now "$NOW" --out registry.json
+```
+
+This writes only a local proposed registry. Its baseline_result remains literal
+null: no fake provider report is created. The exact original provider read and
+validated coverage snapshot are retained with a hash; existing delivered IDs
+and quarantine are copied without changing their meaning. Upload/create this
+registry once and pin the returned Library ID only after the cutover checks.
+Never use bootstrap to replace an existing registry or bypass a failed read.
+This route needs no new natural signal, no canary message and no historical ack
+write. It does not prove native output delivery; that remains a separate check.
+
 ## Exact production prompt replacement
 
 Replace the old task's *selection/output authorization path* with the following
@@ -111,17 +139,20 @@ created Nov 28. This confirms persistence across these Work sessions, not access
 from the native production task. Notion has no surfaced equivalent CAS; the
 optional Notion journal must not be enabled by assuming six-hour cadence is a lock.
 
-The task owner must verify a readable complete baseline, acknowledged history,
-preserved quarantine, no old-format writer in flight, actual run/result binding,
-and access to the pinned registry from the original scheduler. Work does not
+The task owner must verify a readable complete baseline or the strictly accounted
+null bootstrap above, acknowledged history, preserved quarantine, no old-format
+writer in flight, actual run/result binding, and access to the pinned registry
+from the original scheduler. Work does not
 bootstrap production around an unknown result or activate anything. No actual
 private report values or incident IDs belong in this public repository.
 
-Tests use the actual current scanner Packet builder and invoke `live-plan` in
-fresh CLI processes. They reproduce the old three-item resend and verify the
+Tests also reject unsafe null bootstrap and preserve explicitly quarantined
+unknowns without acknowledgement. Tests use the actual current scanner Packet
+builder and invoke `live-plan` in fresh CLI processes. They reproduce the old three-item resend and verify the
 new one-item selection, unknown/no-ack behavior, healthy legacy/new proof,
 missing/truncated/wrong-scope source, missing/wrong/corrupt store, overwritten
 result before/after capture, acknowledgement-response loss and no-new silence.
 The existing reporter suite retains its concurrent-CAS and ambiguous-release
 checks. These fixtures do not prove hosted output rendering or actual native
-provider access; the original task's canary/rollout must verify those capabilities.
+provider access; the task owner must verify those capabilities in the authorized
+rollout. This change does not authorize an extra production test message.
