@@ -1,6 +1,9 @@
 # Provider-result bridge: candidate production patch and runner
 
-**Not activated by Work.** This is the production candidate for PR #22. Do not
+**Not activated by Work.** Use the guarded production entry in
+[the deployment patch](reporter-durable-production-patch.md): `live-plan` and
+`live-requirements`. Bare `plan`/`requirements` remain offline primitives.
+This builds on the merged PR #22 candidate. Do not
 activate the earlier handoff-only transport: healthy new reports must be
 acknowledged through their actual provider result on a later run.
 
@@ -61,7 +64,11 @@ previous bytes/pins. Exact file digests are in `config/reporter-bridge-pins.json
 at the same reviewed commit. `reporter_dispatch.py` is imported for canonical encoding
 and stable identity only; its handoff-only mode is not used.
 
-Run `init` with the actual already-read baseline provider result, valid persisted
+If the native read explicitly returns null after a closed run, the
+[accounted-outbox bootstrap](reporter-durable-production-patch.md#bootstrap-without-waiting-for-another-market-signal)
+can initialize without inventing prior evidence or waiting for a new signal.
+It requires a fresh complete outbox fully covered by receipts/quarantine.
+Otherwise run `init` with the actual already-read baseline provider result, valid persisted
 receipt, exact quarantine, configured automation/destination and verified current
 run ID. The output is a private local file. Upload it once using Library create,
 apply returned identity, and pin its actual `library_file_id` in the existing
@@ -93,6 +100,9 @@ fixtures to the production conversation. Do not use handoff-only transport.
    including run_id, created_at, content_text, content_truncated and failure flags.
    Obtain the actual current execution/run ID and start time; never invent them.
    A room message, completed flag or reconstructed object is not a substitute.
+   Save the complete original structured peek payload as provider-read.json,
+   including its one automations entry and run_details; never rebuild a success
+   envelope around a failed read. Extract the original result only for bootstrap.
    Save tool-returned data programmatically, without transcribing report bytes.
 
 2. Read Packet and Delivered IDs completely using existing schema/Markdown
@@ -100,9 +110,13 @@ fixtures to the production conversation. Do not use handoff-only transport.
    Library file/version metadata. Read the Library skill for its current transfer
    and writeback instructions. Never treat a failed/truncated registry read as
    an empty registry. Retain the observed current_version_number for every write.
-   Verify registry automation/destination match the configured originals.
+   Verify registry automation/destination match the configured originals. Save
+   registry-ref.json with actual library_file_id, file_id, file_name and
+   current_version_number plus measured size_bytes and SHA-256 of these exact
+   materialized bytes. Pin the configured Library ID; do not create an empty
+   replacement when a read fails.
 
-3. First run reporter_bridge.py requirements using the same exact registry,
+3. First run reporter_bridge.py live-requirements using the same exact registry,
    Packet, Delivered IDs, original provider result and actual current run/time.
    It performs source validation and returns a download list only, never an ack.
    Materialize only that list: already acknowledged historical batches require
@@ -119,7 +133,7 @@ fixtures to the production conversation. Do not use handoff-only transport.
    never replace, restore or delete them. The actual provider result supplies
    provenance; a matching local file/hash alone is not delivery proof.
 
-4. Run reporter_bridge.py plan against these exact files and actual current
+4. Run reporter_bridge.py live-plan against these exact files and actual current
    run/time. Healthy legacy v3 results pass through the unchanged v3 parser.
    New results require the registered run ID, exact full body and final short
    marker to match the separately loaded evidence. A known claim whose evidence
@@ -187,15 +201,15 @@ python reporter_bridge.py init --automation-id "$AUTOMATION" --destination "$DES
   --delivered delivered.txt --quarantine quarantine.json --provider-result provider-result.json \
   --now "$STARTED_AT" --run-id "$CURRENT_RUN" --out registry.json
 
-python reporter_bridge.py requirements --automation-id "$AUTOMATION" --destination "$DESTINATION" \
-  --registry registry.json --packet packet.json --delivered delivered.txt \
-  --provider-result provider-result.json --now "$STARTED_AT" --run-id "$CURRENT_RUN" \
-  --out evidence-requirements.json
+python reporter_bridge.py live-requirements --automation-id "$AUTOMATION" --destination "$DESTINATION" \
+  --registry registry.json --registry-ref registry-ref.json --library-file-id "$REGISTRY_LIBRARY_ID" \
+  --packet packet.json --delivered delivered.txt --provider-read provider-read.json \
+  --now "$NOW" --run-id "$CURRENT_RUN" --out evidence-requirements.json
 
-python reporter_bridge.py plan --automation-id "$AUTOMATION" --destination "$DESTINATION" \
-  --registry registry.json --packet packet.json --delivered delivered.txt \
-  --provider-result provider-result.json --manifest-dir evidence \
-  --now "$STARTED_AT" --run-id "$CURRENT_RUN" --out decision.json
+python reporter_bridge.py live-plan --automation-id "$AUTOMATION" --destination "$DESTINATION" \
+  --registry registry.json --registry-ref registry-ref.json --library-file-id "$REGISTRY_LIBRARY_ID" \
+  --packet packet.json --delivered delivered.txt --provider-read provider-read.json --manifest-dir evidence \
+  --now "$NOW" --run-id "$CURRENT_RUN" --out decision.json
 
 python reporter_bridge.py prepare --automation-id "$AUTOMATION" --destination "$DESTINATION" \
   --registry registry.json --packet packet.json --decision decision.json \
