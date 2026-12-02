@@ -240,6 +240,58 @@ def required_evidence(packet, delivered, registry, result, now, current_run_id):
             'max_full_download_bytes': sum(r['size_bytes'] for r in needed.values())}
 
 
+
+def live_inputs(provider_read, registry_raw, registry_ref, automation_id, destination,
+                registry_library_id, now, current_run_id):
+    """Production read boundary; pass original tool payloads, never a success stub.
+
+    A successful native read may explicitly have latest_result=null. A failed,
+    absent, wrong-scope or truncated read is not that state. Durable reservations
+    make an explicit null safe after verified cutover; no legacy fallback exists.
+    """
+    check(isinstance(provider_read, dict) and not provider_read.get('isError') and
+          provider_read.get('status') != 'ERROR', 'automation read failed', 'SOURCE_READ_FAILED')
+    entries = provider_read.get('automations')
+    check(isinstance(entries, list) and len(entries) == 1, 'one exact automation read required', 'SOURCE_READ_FAILED')
+    task = entries[0]
+    check(isinstance(task, dict) and task.get('id') == automation_id,
+          'automation scope differs', 'SOURCE_READ_FAILED')
+    check(isinstance(current_run_id, str) and bool(current_run_id),
+          'actual current run ID required', 'SOURCE_READ_FAILED')
+    details = task.get('run_details')
+    check(isinstance(details, dict) and 'latest_result' in details,
+          'provider result field unavailable', 'SOURCE_READ_FAILED')
+    running = details.get('last_run')
+    check(isinstance(running, dict) and running.get('id') == current_run_id,
+          'current execution is not the recorded run', 'SOURCE_READ_FAILED')
+    check(gate.instant(running.get('started_at')) <= gate.instant(now),
+          'current run has not started', 'SOURCE_READ_FAILED')
+    result = details['latest_result']
+    task_destination = task.get('conversation_id')
+    if task_destination is not None:
+        check(task_destination == destination, 'task destination differs', 'SOURCE_READ_FAILED')
+    if result is not None:
+        source(result, now, current_run_id)
+        chat = result.get('chat_ref')
+        check(isinstance(chat, dict) and chat.get('id') == destination and chat.get('type') == 'chatgpt',
+              'actual result destination binding missing/different', 'SOURCE_READ_FAILED')
+    else:
+        check(task_destination == destination,
+              'null result needs configured destination binding', 'SOURCE_READ_FAILED')
+    check(isinstance(registry_library_id, str) and bool(registry_library_id), 'pinned registry Library ID required')
+    validate_ref(registry_ref)
+    check(registry_ref['library_file_id'] == registry_library_id,
+          'wrong persistent registry', 'REGISTRY_READ_FAILED')
+    version = registry_ref.get('current_version_number')
+    check(type(version) is int and version >= 0, 'registry version unavailable', 'REGISTRY_READ_FAILED')
+    check(len(registry_raw) == registry_ref['size_bytes'] and sha(registry_raw) == registry_ref['sha256'],
+          'registry readback bytes differ', 'REGISTRY_READ_FAILED')
+    registry = validate_registry(gate.loads(registry_raw.decode('utf-8')))
+    check(registry['automation_id'] == automation_id and registry['destination'] == destination,
+          'registry scope differs', 'REGISTRY_READ_FAILED')
+    return registry, result, version
+
+
 def prepare(packet, decision, registry, body, rendered_ids, now, run_id, assets=None):
     gate.validate_packet(packet, now)
     validate_registry(registry)
@@ -307,9 +359,10 @@ def release(before, candidate, actual, write_result, expected_version, library_f
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('command', choices=['init', 'requirements', 'plan', 'prepare', 'reserve', 'release'])
+    p.add_argument('command', choices=['init', 'requirements', 'plan', 'live-requirements', 'live-plan', 'prepare', 'reserve', 'release'])
     for key in ['registry', 'packet', 'delivered', 'quarantine', 'provider-result', 'decision', 'body',
-                'rendered-ids', 'assets', 'manifest', 'manifest-ref', 'candidate', 'actual', 'write-result', 'out']:
+                'rendered-ids', 'assets', 'manifest', 'manifest-ref', 'candidate', 'actual', 'write-result',
+                'provider-read', 'registry-ref', 'out']:
         p.add_argument('--'+key, type=Path)
     p.add_argument('--manifest-dir', type=Path)
     for key in ['now', 'run-id', 'automation-id', 'destination', 'library-file-id']:
@@ -333,6 +386,15 @@ def main(argv=None):
         if a.command == 'init':
             out = initialize(a.automation_id, a.destination, raw(a.delivered).decode(), read(a.quarantine),
                              read(a.provider_result), a.now, a.run_id)
+        elif a.command in {'live-requirements', 'live-plan'}:
+            registry, result, version = live_inputs(read(a.provider_read), raw(a.registry),
+                read(a.registry_ref), a.automation_id, a.destination, a.library_file_id, a.now, a.run_id)
+            if a.command == 'live-requirements':
+                out = required_evidence(read(a.packet), raw(a.delivered).decode(), registry, result, a.now, a.run_id)
+            else:
+                out = plan(read(a.packet), raw(a.delivered).decode(), registry, result, manifests, a.now, a.run_id)
+            out['registry_expected_version'] = version
+            out['registry_library_file_id'] = a.library_file_id
         elif a.command == 'requirements':
             out = required_evidence(read(a.packet), raw(a.delivered).decode(), read(a.registry),
                                     read(a.provider_result) if a.provider_result else None, a.now, a.run_id)
