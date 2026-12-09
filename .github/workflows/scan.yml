@@ -72,7 +72,7 @@ jobs:
           value["nonblocking_gap_recovery"] = True
           value["nonblocking_signal_recovery"] = True
           value["nonblocking_history_replay"] = True
-          value["nonblocking_gap_recovery_instruments"] = ["DXY", "BRENT", "XAUUSD", "US10Y", "US30Y"]
+          value["nonblocking_gap_recovery_instruments"] = ["DXY", "BRENT", "XAUUSD", "US02Y", "US05Y", "US10Y", "US30Y"]
           value["historical_correction_reporting"] = False
           p = pathlib.Path("config/universe.json")
           p.write_text(json.dumps(value))
