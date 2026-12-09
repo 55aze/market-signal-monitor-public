@@ -58,6 +58,63 @@ jobs:
                       if client.ws is not None: client.ws.close()
           assert len(metadata)>=4,metadata
           PY
+      - name: Read-only same-feed lower timeframe gap audit
+        run: |
+          python - <<'PY'
+          import json
+          import pandas as pd
+          from tvDatafeed import TvDatafeed, Interval
+          gaps={'US02Y':['04:30','20:00','20:30','21:00','21:30'],
+                'US05Y':['19:30','20:00','20:30','21:00','21:30'],
+                'US10Y':['20:00','20:30','21:00','21:30'],
+                'US30Y':['19:30','20:00','20:30','21:00','21:30']}
+          def read(symbol,interval,count):
+              client=TvDatafeed()
+              try:
+                  f=client.get_hist(symbol,'TVC',interval,n_bars=count,extended_session=False)
+                  assert f is not None and not f.empty,symbol
+                  idx=pd.DatetimeIndex(f.index)
+                  f.index=idx.tz_localize('UTC') if idx.tz is None else idx.tz_convert('UTC')
+                  f=f.sort_index()
+                  assert not f.index.has_duplicates
+                  return f
+              finally:
+                  if client.ws is not None: client.ws.close()
+          cols=['open','high','low','close']
+          day=pd.Timestamp('2026-11-27T00:00Z')
+          end=day+pd.Timedelta(days=1)
+          for symbol,missing in gaps.items():
+              native=read(symbol,Interval.in_30_minute,5000)
+              native=native.loc[(native.index>=day)&(native.index<end)]
+              assert not native.empty
+              for interval,minutes in ((Interval.in_15_minute,15),(Interval.in_5_minute,5)):
+                  fine=read(symbol,interval,10000)
+                  print('YIELD_FINE_RANGE '+json.dumps(dict(symbol=symbol,minutes=minutes,first=fine.index[0].isoformat(),last=fine.index[-1].isoformat(),returned=len(fine))),flush=True)
+                  if fine.index[0]>day or fine.index[-1]<end:
+                      print('YIELD_FINE_INSUFFICIENT '+json.dumps(dict(symbol=symbol,minutes=minutes)),flush=True)
+                      continue
+                  def children(at):
+                      ix=pd.date_range(at,periods=30//minutes,freq=f'{minutes}min')
+                      x=fine.reindex(ix)
+                      count=int(x[cols].notna().all(axis=1).sum())
+                      vals=None
+                      if count==len(ix):
+                          vals=[float(x.open.iloc[0]),float(x.high.max()),float(x.low.min()),float(x.close.iloc[-1])]
+                      return count,vals
+                  controls=0
+                  match=0
+                  for at,row in native.iterrows():
+                      count,vals=children(at)
+                      if vals is not None:
+                          controls+=1
+                          match+=all(abs(a-float(b))<1e-8 for a,b in zip(vals,row[cols]))
+                  result=[]
+                  for stamp in missing:
+                      at=pd.Timestamp(f'2026-11-27T{stamp}:00Z')
+                      count,vals=children(at)
+                      result.append(dict(open=at.isoformat(),native_present=at in native.index,fine_count=count,required=30//minutes,complete_ohlc=vals))
+                  print('YIELD_FINE_AUDIT '+json.dumps(dict(symbol=symbol,minutes=minutes,control_complete=controls,control_match=match,missing=result)),flush=True)
+          PY
       - name: Full regression suite
         run: python -m unittest discover -s tests -v
       - name: Native seven-stream read-only replay
