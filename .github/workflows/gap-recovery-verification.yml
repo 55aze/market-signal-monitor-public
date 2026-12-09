@@ -22,6 +22,42 @@ jobs:
           python-version: '3.12'
           cache: pip
       - run: python -m pip install -e . -r requirements-tv.txt
+      - name: Audit exact native Treasury holiday session metadata and repeated history
+        run: |
+          python - <<'PY'
+          import json,re
+          import pandas as pd
+          from tvDatafeed import TvDatafeed, Interval
+          fields={'name','full_name','pro_name','exchange','timezone','session','session_display','session_holidays','corrections','subsessions','regular_session','has_intraday','has_daily','intraday_multipliers'}
+          original=getattr(TvDatafeed,'_TvDatafeed__create_df')
+          metadata=[]
+          def capture(raw,symbol):
+              for frame in re.split(r'~m~\d+~m~',raw):
+                  try: msg=json.loads(frame.strip())
+                  except (ValueError,TypeError): continue
+                  if isinstance(msg,dict) and msg.get('m')=='symbol_resolved':
+                      payload=msg.get('p',[])
+                      if payload and isinstance(payload[-1],dict):
+                          record={'symbol':symbol,'metadata':{k:v for k,v in payload[-1].items() if k in fields}}
+                          metadata.append(record)
+                          print('YIELD_NATIVE_METADATA '+json.dumps(record),flush=True)
+              return original(raw,symbol)
+          setattr(TvDatafeed,'_TvDatafeed__create_df',staticmethod(capture))
+          for symbol in ('US02Y','US05Y','US10Y','US30Y'):
+              for count in (5000,10000):
+                  client=TvDatafeed()
+                  try:
+                      frame=client.get_hist(symbol,'TVC',Interval.in_30_minute,n_bars=count,extended_session=False)
+                      assert frame is not None and not frame.empty,symbol
+                      idx=pd.DatetimeIndex(frame.index)
+                      idx=idx.tz_localize('UTC') if idx.tz is None else idx.tz_convert('UTC')
+                      day=idx[(idx>=pd.Timestamp('2026-11-27T00:00Z'))&(idx<pd.Timestamp('2026-11-28T00:00Z'))]
+                      assert len(day)>0,symbol
+                      print('YIELD_NATIVE_HISTORY '+json.dumps({'symbol':symbol,'requested':count,'returned':len(idx),'first':idx[0].isoformat(),'last':idx[-1].isoformat(),'nov27_opens':[x.isoformat() for x in day]}),flush=True)
+                  finally:
+                      if client.ws is not None: client.ws.close()
+          assert len(metadata)>=4,metadata
+          PY
       - name: Full regression suite
         run: python -m unittest discover -s tests -v
       - name: Native seven-stream read-only replay
