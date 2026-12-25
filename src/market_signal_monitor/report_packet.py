@@ -139,6 +139,43 @@ def _report_line(event, *, inline_quality=True):
             f"{event.get('reason', '')}").rstrip(' ·')
 
 
+def _partition_signal_confirmations(events, now):
+    """Hold ambiguous time evidence without acknowledging or changing raw events.
+
+    An exact session-close label can carry a provider's terminal print rather
+    than a positive-duration candle. The producer cannot invent a close time.
+    If a second signal from that same stream shares its confirmation time,
+    hold it too until the two native observations are reconciled.
+    """
+    reasons = {}
+    conflicting = set()
+    keys = {}
+    for e in events:
+        if e['kind'] != 'RAW_SIGNAL':
+            continue
+        try:
+            bar, confirmed = stamp(e['bar_at']), stamp(e['confirmed_at'])
+            key = (e['ticker'], e['origin_tf'], confirmed)
+            keys[e['id']] = key
+            if bar == confirmed:
+                reasons[e['id']] = 'non_positive_bar_duration'
+                conflicting.add(key)
+            elif bar > confirmed:
+                reasons[e['id']] = 'non_positive_bar_duration'
+            elif confirmed > stamp(now):
+                reasons[e['id']] = 'future_confirmation'
+        except (KeyError, ValueError, TypeError, AttributeError):
+            reasons[e['id']] = 'unreadable_confirmation'
+    for eid, key in keys.items():
+        if eid not in reasons and key in conflicting:
+            reasons[eid] = 'conflicting_terminal_confirmation'
+    eligible = [e for e in events if e['id'] not in reasons]
+    held = [{'id': e['id'], 'stream': f"{e.get('ticker')}:{e.get('origin_tf')}",
+             'reason': reasons[e['id']], 'confirmed_at': e.get('confirmed_at')}
+            for e in events if e['id'] in reasons]
+    return eligible, held
+
+
 def packet(states, *, now, since, membership=None, exposure=None,
            max_items=MAX_BATCH_ITEMS, max_chars=MAX_PACKET_CHARS,
            operational_errors=None, coverage=None, signal_report=False, instruments=None,
@@ -150,9 +187,15 @@ def packet(states, *, now, since, membership=None, exposure=None,
     events = sorted([e for s in states for e in s['pending']
                      if not signal_report or e['kind'] in report_kinds],
                     key=lambda e: (stamp(e['at']), e['id']))
+    total_pending = len(events)
+    held = []
     if signal_report:
+        events, held = _partition_signal_confirmations(events, now)
+        if held:
+            operational_errors = [dict(kind='signal_confirmation_hold',
+                count=len(held), items=held[:MAX_DIAGNOSTIC_ITEMS])] + list(operational_errors or [])
         from .report_view import watch_context
-        watch = watch_context(states, now, instruments or [])
+        watch = watch_context(states, now, instruments or [], held_confirmations=held)
     # Bounded work: at most max_items candidates. Rebuild all associated context
     # for each prefix; never omit an event while acknowledging its ID.
     for count in range(min(len(events), max_items), -1, -1):
@@ -175,8 +218,10 @@ def packet(states, *, now, since, membership=None, exposure=None,
             data['coverage_snapshot'] = {}
             data['context_omitted']['affected_states'] = 0
             data['context_omitted']['themes'] = 0
-        data['batch'] = dict(total_pending=len(events), included=count,
-                             remaining=len(events) - count, order='oldest_first')
+        data['batch'] = dict(total_pending=total_pending, included=count,
+                             remaining=total_pending - count, order='oldest_first')
+        if held:
+            data['batch']['held_confirmation_count'] = len(held)
         if operational_errors is not None:
             data['operational_errors'] = operational_errors[:MAX_DIAGNOSTIC_ITEMS]
             data['context_omitted']['operational_errors'] = max(
