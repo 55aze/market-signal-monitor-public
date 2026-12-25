@@ -47,7 +47,7 @@ class ReportViewTests(unittest.TestCase):
 
     def test_internal_records_retained_but_not_delivery_or_receipt(self):
         s=state()
-        s['pending']=[dict(id='raw',kind='RAW_SIGNAL',ticker='TEST',origin_tf='30m',signal='Bottom',at='2026-10-15T15:00:00Z'),dict(id='internal',kind='TICKER_STAGE_CHANGE',ticker='TEST',at='2026-10-15T15:00:00Z')]
+        s['pending']=[dict(id='raw',kind='RAW_SIGNAL',ticker='TEST',origin_tf='30m',signal='Bottom',at='2026-10-15T15:00:00Z',bar_at='2026-10-15T14:30:00Z',confirmed_at='2026-10-15T15:00:00Z',price=1.0,value_unit='Price',market_timezone='UTC'),dict(id='internal',kind='TICKER_STAGE_CHANGE',ticker='TEST',at='2026-10-15T15:00:00Z')]
         before=deepcopy(s)
         p=packet([s],now=NOW,since='2026-10-13T00:15:00Z',signal_report=True,instruments=INSTRUMENTS)
         self.assertEqual(p['acknowledgement_ids'],['raw'])

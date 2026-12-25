@@ -16,10 +16,16 @@ def compact_structure(tf, structure):
     return ladder.replace('顶', '').replace('底', '')
 
 
-def watch_context(states, now, instruments):
+def watch_context(states, now, instruments, *, held_confirmations=()):
     cutoff = stamp(now)
     metadata = {key: i for i in instruments for key in (i['id'], i.get('notion_ticker', i['id']))}
     rows = []
+    held_keys = set()
+    for h in held_confirmations:
+        try:
+            held_keys.add((h['stream'], stamp(h['confirmed_at'])))
+        except (KeyError, ValueError, TypeError, AttributeError):
+            pass
     for s in states:
         ticker = s['ticker']
         instrument = metadata.get(ticker)
@@ -42,10 +48,16 @@ def watch_context(states, now, instruments):
             at, confirmed = e.get('timestamp'), e.get('confirmation_at')
             if tf not in TF or direction not in {'Bottom', 'Sell'} or not at or not confirmed:
                 continue
-            if not cutoff - timedelta(days=14) <= stamp(confirmed) <= cutoff:
+            try:
+                bar_time, confirmation_time = stamp(at), stamp(confirmed)
+            except (ValueError, TypeError, AttributeError):
+                continue
+            if (bar_time >= confirmation_time or
+                    (f'{ticker}:{tf}', confirmation_time) in held_keys or
+                    not cutoff - timedelta(days=14) <= confirmation_time <= cutoff):
                 continue
             # Same bar/direction is one signal even across indicator versions.
-            signals[(tf, direction, stamp(at))] = e
+            signals[(tf, direction, bar_time)] = e
         recent = list(signals.values())
         high = [e for e in recent if TF[e['timeframe']] >= TF['4H']]
         cluster = [e for e in recent if e['timeframe'] == '30m' and e['signal'] == 'Bottom'
@@ -62,6 +74,12 @@ def watch_context(states, now, instruments):
             expected = freshness.get('expected_latest')
             current = (freshness.get('status') == 'current' and actual is not None
                        and expected is not None and stamp(actual) == stamp(expected))
+            if structure.get('confirmed_at'):
+                try:
+                    if (f'{ticker}:{tf}', stamp(structure['confirmed_at'])) in held_keys:
+                        current = False
+                except (ValueError, TypeError, AttributeError):
+                    current = False
             latest = []
             for direction in ('Bottom', 'Sell'):
                 matches = [e for e in recent if e['timeframe'] == tf and e['signal'] == direction]
