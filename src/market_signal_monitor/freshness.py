@@ -2,6 +2,7 @@
 import pandas as pd
 
 from .confirmation import policy_for, _overnight_sessions, _fixed_week_bounds, provider_week_grid
+from .calendar_exceptions import calendar_exclusion
 
 
 _DURATIONS = {
@@ -184,7 +185,8 @@ def _expected(instrument, timeframe, start_exclusive, now):
         grid = provider_week_grid(policy, timeframe,
             (start_exclusive.tz_convert(policy['timezone'])-pd.Timedelta(days=8)).date(),
             (now.tz_convert(policy['timezone'])+pd.Timedelta(days=8)).date())
-        return sorted({op for op, cl in grid if op > start_exclusive and cl <= now}), 'provider_week'
+        return sorted({op for op, cl in grid if op > start_exclusive and cl <= now
+                       and not calendar_exclusion(instrument, timeframe, op)}), 'provider_week'
     if policy["type"] == "exchange_calendar":
         return _calendar_expected(policy, timeframe, start_exclusive, now), "exchange_calendar"
     if policy["type"] == "overnight_calendar":
