@@ -33,6 +33,7 @@ class StatusStore:
         self.client, self.source = client, source
         self._attempt_assessments = {}
         self._recovery_states = {}
+        self._last_freshness = {}
 
     def preflight(self):
         actual = self.client.request('GET', f'data_sources/{self.source}')['properties']
@@ -71,7 +72,9 @@ class StatusStore:
         checkpoint = pd.Timestamp(value['start']) if value else None
         encoded = ''.join(x.get('plain_text', x.get('text', {}).get('content', ''))
                           for x in row['properties'].get('Current Structure', {}).get('rich_text', []))
-        self._recovery_states[row['id']] = decode_recovery(json.loads(encoded).get('recovery', {})) if encoded else {}
+        structure = json.loads(encoded) if encoded else {}
+        self._recovery_states[row['id']] = decode_recovery(structure.get('recovery', {}))
+        self._last_freshness[row['id']] = structure.get('freshness', {})
         # Populate additive display columns even when a higher timeframe is not due.
         if ('Freshness Status' in getattr(self, 'freshness_fields', set())
                 and not row['properties'].get('Freshness Status', {}).get('select')):
@@ -85,6 +88,9 @@ class StatusStore:
 
     def load_recovery(self, page):
         return self._recovery_states.get(page, {})
+
+    def load_last_freshness(self, page):
+        return self._last_freshness.get(page, {})
 
     @staticmethod
     def _run_url_props():

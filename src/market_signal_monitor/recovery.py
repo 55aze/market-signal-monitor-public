@@ -6,7 +6,18 @@ Historical signal reconciliation is intentionally not claimed by this module.
 """
 import pandas as pd
 from .freshness import assess_freshness
-from .recovery_revisions import observe_changes
+from .recovery_revisions import observe_changes, unpack_fingerprints
+from .calendar_exceptions import calendar_exclusion
+
+
+def recovery_enabled_for(config, instrument, timeframe):
+    """Retain the existing 30m rollout and allow explicitly named higher-TF streams."""
+    if not config.get('nonblocking_gap_recovery'):
+        return False
+    if timeframe == '30m':
+        return instrument['id'] in config.get('nonblocking_gap_recovery_instruments',
+                                              [i['id'] for i in config['instruments']])
+    return f"{instrument['id']}:{timeframe}" in config.get('nonblocking_gap_recovery_streams', ())
 
 
 def reconcile(bars_index, instrument, timeframe, now, latest, continuous,
@@ -36,6 +47,21 @@ def reconcile(bars_index, instrument, timeframe, now, latest, continuous,
                            pd.Timestamp(at) <= pd.Timestamp(processed)}
     for at in resolved:
         resolved_evidence[at] = {**ledger.pop(at), "recovered_at":pd.Timestamp(now).isoformat()}
+    # Calendar corrections are not recovered candles. Retain their original
+    # evidence separately, and never erase an observed-bar disappearance.
+    calendar_excluded = dict(previous.get('calendar_excluded_gaps', {}))
+    if enabled and freshness['verification'] == 'provider_week':
+        candidates = {at: calendar_exclusion(instrument, timeframe, at)
+                      for at, entry in ledger.items()
+                      if entry.get('reason') == 'expected_native_bar_missing'}
+        candidates = {at: reason for at, reason in candidates.items() if reason}
+        if candidates:
+            old_observations = unpack_fingerprints(previous.get('bar_fingerprints'))
+            for at, reason in candidates.items():
+                if at in old_observations:
+                    continue
+                calendar_excluded[at] = {**ledger.pop(at), 'excluded_at': pd.Timestamp(now).isoformat(),
+                                         'calendar_reason': reason}
     for at in missing:
         if at not in ledger:
             ledger[at] = {"first_seen": pd.Timestamp(now).isoformat(),
@@ -104,6 +130,7 @@ def reconcile(bars_index, instrument, timeframe, now, latest, continuous,
                     pending_replay_count=len(pending_replay),
                     data_gap_present=bool(interior or unverified),
                     historical_replay_pending=bool(pending_replay),
+                    calendar_excluded_gap_count=len(calendar_excluded),
                     processed_through=actual.isoformat(), continuous_through=through)
     state = dict(version=1, source_identity=source_identity, expected_through=freshness["expected_latest"],
                  available_through=actual.isoformat(), processed_through=actual.isoformat(),
@@ -112,6 +139,7 @@ def reconcile(bars_index, instrument, timeframe, now, latest, continuous,
                  live_event_ids=list(previous.get("live_event_ids", [])),
                  classification_active=bool(previous.get("classification_active") or blocked),
                  resolved_gaps=resolved_evidence, bar_revision_evidence=revisions,
+                 calendar_excluded_gaps=calendar_excluded,
                  bar_fingerprints=packed,
                  replay_journal=list(previous.get("replay_journal", [])),
                  pending_history_ids=dict(previous.get("pending_history_ids",{})),
