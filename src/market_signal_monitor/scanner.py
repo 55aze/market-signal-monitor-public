@@ -18,7 +18,8 @@ from .snapshot import snapshot
 from .confirmation import confirmation_times, has_close_policy, policy_id
 from .freshness import assess_freshness, gap_error, scan_due
 from .history import POLICY, dependency_masks, history_evidence
-from .recovery import reconcile
+from .recovery import reconcile, recovery_enabled_for
+from .calendar_exceptions import needs_calendar_recheck
 from .recovery_signals import recovery_events, classify_events
 from .recovery_fetch import deep_fetch_request, deeper_fetch
 from .history_reconcile import replay_plan, queue_historical, historical_written, finish_replay
@@ -206,10 +207,8 @@ def run(config, *, mode="dry-run", since=None, selected=None, limit=None,
             key = f"{instrument['id']}:{timeframe}"
             ticker = instrument.get("notion_ticker", instrument["id"])
             status_page = previous_through = freshness = recovery = None
-            recovery_enabled = bool(config.get('nonblocking_gap_recovery') and timeframe == '30m'
-                                    and mode == 'live' and hasattr(status_store, 'load_recovery')
-                                    and instrument["id"] in config.get("nonblocking_gap_recovery_instruments",
-                                                                       [i["id"] for i in instruments]))
+            recovery_enabled = bool(mode == 'live' and hasattr(status_store, 'load_recovery')
+                                    and recovery_enabled_for(config, instrument, timeframe))
             previous_recovery = {}
             deep_attempt = None
             phase = "status_read"
@@ -218,8 +217,12 @@ def run(config, *, mode="dry-run", since=None, selected=None, limit=None,
                     status_page, previous_through = status_store.load_live(key)
                     if recovery_enabled:
                         previous_recovery = status_store.load_recovery(status_page)
+                    last_freshness = getattr(status_store, 'load_last_freshness', None)
+                    calendar_recheck = needs_calendar_recheck(instrument, timeframe,
+                        last_freshness(status_page) if last_freshness is not None else {})
                     if (mode == "live" and config.get("schedule_by_close", False)
-                            and not scan_due(instrument, timeframe, previous_through, now)):
+                            and not scan_due(instrument, timeframe, previous_through, now)
+                            and not calendar_recheck):
                         report["streams"].append({"stream": key, "status": "skipped_not_due",
                             "latest_processed_bar": previous_through.isoformat()})
                         continue
@@ -231,7 +234,7 @@ def run(config, *, mode="dry-run", since=None, selected=None, limit=None,
                 fetch_seconds = time.monotonic() - fetch_started
                 if bars.empty:
                     raise InsufficientHistoryWarning("Provider returned no bars")
-                if recovery_enabled and deep_recovery_budget and has_close_policy(instrument):
+                if recovery_enabled and timeframe == '30m' and deep_recovery_budget and has_close_policy(instrument):
                     try:
                         deep_attempt = deep_fetch_request(previous_recovery, bars, instrument,
                             timeframe, pd.Timestamp(datetime.now(timezone.utc)), config.get("bars", 5000),
