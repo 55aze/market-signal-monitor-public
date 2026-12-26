@@ -16,7 +16,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install test dependencies only
-        run: python -m pip install -e . -r requirements-tv.txt
+        run: python -m pip install -e .
       - name: Reproduce prior failures using original code, without credentials
         shell: bash
         run: |
