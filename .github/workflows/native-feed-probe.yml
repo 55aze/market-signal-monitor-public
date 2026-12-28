@@ -17,6 +17,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+          cache: pip
       - name: Install original pinned provider adapter
         run: python -m pip install -e . -r requirements-tv.txt
       - name: Fetch and verify exact native streams without any production credentials
@@ -25,6 +26,9 @@ jobs:
           python - <<'PY'
           from datetime import datetime, timezone
           import json
+          from importlib.metadata import distribution
+          origin = json.loads(distribution('tvdatafeed').read_text('direct_url.json'))
+          assert origin.get('vcs_info', {}).get('commit_id') == 'e6f6aaa7de439ac6e454d9b26d2760ded8dc4923', origin
           import pandas as pd
           from market_signal_monitor.scanner import fetch_worker
           from market_signal_monitor.confirmation import confirmation_times
