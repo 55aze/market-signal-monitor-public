@@ -1,0 +1,63 @@
+name: Read-only IGV SOX native feed probe
+on:
+  push:
+    branches: [audit/igv-sox-source-20261228]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TZ: UTC
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install original pinned provider adapter
+        run: python -m pip install -e . -r requirements-tv.txt
+      - name: Fetch and verify exact native streams without any production credentials
+        shell: bash
+        run: |
+          python - <<'PY'
+          from datetime import datetime, timezone
+          import json
+          import pandas as pd
+          from market_signal_monitor.scanner import fetch_worker
+          from market_signal_monitor.confirmation import confirmation_times
+          from market_signal_monitor.freshness import assess_freshness
+
+          items = [
+              ({"id":"IGV","exchange":"CBOE","symbol":"IGV","extended_session":False},
+               pd.Timestamp("2026-12-24T17:30:00Z")),
+              ({"id":"SOX","exchange":"NASDAQ","symbol":"SOX","extended_session":False},
+               pd.Timestamp("2026-12-24T18:00:00Z")),
+          ]
+          results = []
+          for instrument, checkpoint in items:
+              try:
+                  bars = fetch_worker(instrument, "30m", 5000)
+                  assert not bars.empty and bars.index.is_unique and bars.index.is_monotonic_increasing
+                  now = pd.Timestamp(datetime.now(timezone.utc))
+                  confirmations = confirmation_times(bars, instrument, "30m",
+                      strict_since=checkpoint - pd.Timedelta(days=7))
+                  latest = max((stamp for stamp, close in zip(bars.index, confirmations)
+                                if pd.notna(close) and close <= now), default=pd.NaT)
+                  assert pd.notna(latest) and checkpoint in bars.index and latest >= checkpoint
+                  f = assess_freshness(bars.index, instrument, "30m", now, latest,
+                                       previous_through=checkpoint)
+                  assert f["status"] == "current" and f["missing_count"] == 0, f
+                  result = {"stream":instrument["id"]+":30m","source":instrument["exchange"]+":"+instrument["symbol"],
+                            "rows":len(bars),"latest_confirmed":latest.isoformat(),
+                            "checkpoint_present":True,"freshness":f["status"],"missing":f["missing_count"],
+                            "checked_at":now.isoformat(),"passed":True}
+              except Exception as exc:
+                  result = {"stream":instrument["id"]+":30m","passed":False,"reason":str(exc)[:1500]}
+              results.append(result)
+              print(json.dumps(result),flush=True)
+          if not all(r["passed"] for r in results):
+              raise SystemExit(1)
+          PY
