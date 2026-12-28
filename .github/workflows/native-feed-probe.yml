@@ -34,12 +34,17 @@ jobs:
           from market_signal_monitor.confirmation import confirmation_times
           from market_signal_monitor.freshness import assess_freshness
 
+          from pathlib import Path
+          from market_signal_monitor.confirmation import policy_for
+          config = json.loads(Path("config/universe.example.json").read_text())
+          instruments = {i["id"]:i for i in config["instruments"]}
+          assert (instruments["IGV"]["exchange"], instruments["IGV"]["symbol"]) == ("CBOE", "IGV")
+          assert (instruments["SOX"]["exchange"], instruments["SOX"]["symbol"]) == ("NASDAQ", "SOX")
           items = [
-              ({"id":"IGV","exchange":"CBOE","symbol":"IGV","extended_session":False},
-               pd.Timestamp("2026-12-24T17:30:00Z")),
-              ({"id":"SOX","exchange":"NASDAQ","symbol":"SOX","extended_session":False},
-               pd.Timestamp("2026-12-24T18:00:00Z")),
+              (instruments["IGV"], pd.Timestamp("2026-12-24T17:30:00Z")),
+              (instruments["SOX"], pd.Timestamp("2026-12-24T18:00:00Z")),
           ]
+          assert all(policy_for(i)["type"] == "exchange_calendar" for i, _ in items)
           results = []
           for instrument, checkpoint in items:
               try:
