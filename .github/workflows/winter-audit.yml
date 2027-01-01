@@ -14,6 +14,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          ref: 4e5eed4143a42e396cc53da5e318a582d78d1321
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -21,36 +22,26 @@ jobs:
       - run: python -m pip install -e . -r requirements-tv.txt
       - run: |
           python - <<'PY'
-          import json, re
-          from pathlib import Path
-          from tvDatafeed import TvDatafeed, Interval
-          safe_fields = {'name','full_name','pro_name','exchange','timezone','session','session_display','session_holidays','corrections','subsessions','regular_session','has_intraday','has_daily','intraday_multipliers'}
-          records = []
-          original = getattr(TvDatafeed, '_TvDatafeed__create_df')
-          def capture(raw, symbol):
-              for frame in re.split(r'~m~\d+~m~', raw):
-                  try:
-                      msg = json.loads(frame.strip())
-                  except (ValueError, TypeError):
-                      continue
-                  if isinstance(msg, dict) and msg.get('m') == 'symbol_resolved':
-                      payload = msg.get('p', [])
-                      if payload and isinstance(payload[-1], dict):
-                          record = {'symbol':symbol,'metadata':{k:v for k,v in payload[-1].items() if k in safe_fields}}
-                          records.append(record)
-                          print('SESSION_METADATA '+json.dumps(record), flush=True)
-              return original(raw, symbol)
-          setattr(TvDatafeed, '_TvDatafeed__create_df', staticmethod(capture))
-          for exchange,symbol in [('ICEEUR','BRN1!'),('CBOE','VIX'),('OANDA','XAUUSD'),('FX_IDC','JPYUSD')]:
-              for interval,n in [(Interval.in_30_minute,600),(Interval.in_4_hour,80),(Interval.in_daily,12),(Interval.in_weekly,4)]:
-                  client = TvDatafeed()
-                  try:
-                      bars=client.get_hist(symbol,exchange,interval,n_bars=n)
-                      if bars is not None:
-                          print('LABELS',symbol,interval.value,' '.join(x.strftime('%m%d-%H%M') for x in bars.index),flush=True)
-                  except Exception as exc:
-                      print(type(exc).__name__)
-                  finally:
-                      if client.ws is not None:
-                          client.ws.close()
+          from unittest.mock import Mock
+          import pandas as pd
+          from market_signal_monitor.scanner import run
+          failures = []
+          for name, exchange, symbol, tf, start in [
+              ('XAUUSD','OANDA','XAUUSD','4H','2026-12-24T18:00Z'),
+              ('XAUUSD','OANDA','XAUUSD','1D','2026-12-23T22:00Z'),
+              ('XAUUSD','OANDA','XAUUSD','30m','2026-12-24T18:30Z'),
+              ('BRENT','ICEEUR','BRN1!','1W','2026-12-20T23:00Z'),
+              ('BRENT','ICEEUR','BRN1!','4H','2026-12-23T21:00Z'),
+              ('BRENT','ICEEUR','BRN1!','1D','2026-12-23T01:00Z'),
+              ('VIX','CBOE','VIX','1W','2026-12-21T08:15Z')]:
+              inst=dict(id=name,exchange=exchange,symbol=symbol,extended_session=False)
+              store=Mock()
+              store.load_live.return_value=('memory',pd.Timestamp(start))
+              report=run(dict(instruments=[inst], timeframes=[tf], bars=1200, pine_sha256='audit'),
+                         mode='dry-run', since='2026-12-01T00:00Z',status_store=store)
+              row=report['streams'][0]
+              print('CHECK',name,tf,row['status'],row.get('latest_processed_bar'),row.get('freshness',{}).get('status'),row.get('warning',''),flush=True)
+              if row.get('freshness',{}).get('status')!='current':
+                  failures.append((name,tf))
+          assert not failures, failures
           PY
