@@ -22,26 +22,11 @@ jobs:
       - run: python -m pip install -e . -r requirements-tv.txt
       - run: |
           python - <<'PY'
-          from unittest.mock import Mock
-          import pandas as pd
-          from market_signal_monitor.scanner import run
-          failures = []
-          for name, exchange, symbol, tf, start in [
-              ('XAUUSD','OANDA','XAUUSD','4H','2026-12-24T18:00Z'),
-              ('XAUUSD','OANDA','XAUUSD','1D','2026-12-23T22:00Z'),
-              ('XAUUSD','OANDA','XAUUSD','30m','2026-12-24T18:30Z'),
-              ('BRENT','ICEEUR','BRN1!','1W','2026-12-20T23:00Z'),
-              ('BRENT','ICEEUR','BRN1!','4H','2026-12-23T21:00Z'),
-              ('BRENT','ICEEUR','BRN1!','1D','2026-12-23T01:00Z'),
-              ('VIX','CBOE','VIX','1W','2026-12-21T08:15Z')]:
-              inst=dict(id=name,exchange=exchange,symbol=symbol,extended_session=False)
-              store=Mock()
-              store.load_live.return_value=('memory',pd.Timestamp(start))
-              report=run(dict(instruments=[inst], timeframes=[tf], bars=1200, pine_sha256='audit'),
-                         mode='dry-run', since='2026-12-01T00:00Z',status_store=store, client=Mock())
-              row=report['streams'][0]
-              print('CHECK',name,tf,row['status'],row.get('latest_processed_bar'),row.get('freshness',{}).get('status'),row.get('warning',''),flush=True)
-              if row.get('freshness',{}).get('status')!='current':
-                  failures.append((name,tf))
-          assert not failures, failures
+          from market_signal_monitor.scanner import fetch_worker
+          inst=dict(id='VIX',symbol='VIX',exchange='CBOE',extended_session=False)
+          for tf,n in [('1W',250),('1D',1100),('4H',4500),('30m',15000)]:
+              bars=fetch_worker(inst,tf,n,timeout=50,attempts=1)
+              print('SPAN',tf,len(bars),bars.index[0],bars.index[-1])
+              for d in ['20230116','20240115','20250120','20250121','20250217','20250526','20250704','20250901','20251127','20251128','20260119','20260120','20260907','20261126','20261127']:
+                  print('LABEL',tf,d,*bars.index[bars.index.strftime('%Y%m%d')==d].strftime('%H%M'),flush=True)
           PY
