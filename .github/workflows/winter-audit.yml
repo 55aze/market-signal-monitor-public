@@ -38,7 +38,7 @@ jobs:
               store=Mock()
               store.load_live.return_value=('memory',pd.Timestamp(start))
               report=run(dict(instruments=[inst], timeframes=[tf], bars=1200, pine_sha256='audit'),
-                         mode='dry-run', since='2026-12-01T00:00Z',status_store=store)
+                         mode='dry-run', since='2026-12-01T00:00Z',status_store=store, client=Mock())
               row=report['streams'][0]
               print('CHECK',name,tf,row['status'],row.get('latest_processed_bar'),row.get('freshness',{}).get('status'),row.get('warning',''),flush=True)
               if row.get('freshness',{}).get('status')!='current':
