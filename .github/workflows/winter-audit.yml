@@ -1,0 +1,55 @@
+name: Read-only winter sessions
+on:
+  push:
+    branches: [audit/native-20270101]
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TZ: UTC
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -e . -r requirements-tv.txt
+      - run: |
+          python - <<'PY'
+          import json, re
+          from pathlib import Path
+          from tvDatafeed import TvDatafeed, Interval
+          safe_fields = {'name','full_name','pro_name','exchange','timezone','session','session_display','session_holidays','corrections','subsessions','regular_session','has_intraday','has_daily','intraday_multipliers'}
+          records = []
+          original = getattr(TvDatafeed, '_TvDatafeed__create_df')
+          def capture(raw, symbol):
+              for frame in re.split(r'~m~\d+~m~', raw):
+                  try:
+                      msg = json.loads(frame.strip())
+                  except (ValueError, TypeError):
+                      continue
+                  if isinstance(msg, dict) and msg.get('m') == 'symbol_resolved':
+                      payload = msg.get('p', [])
+                      if payload and isinstance(payload[-1], dict):
+                          record = {'symbol':symbol,'metadata':{k:v for k,v in payload[-1].items() if k in safe_fields}}
+                          records.append(record)
+                          print('SESSION_METADATA '+json.dumps(record), flush=True)
+              return original(raw, symbol)
+          setattr(TvDatafeed, '_TvDatafeed__create_df', staticmethod(capture))
+          for exchange,symbol in [('ICEEUR','BRN1!'),('CBOE','VIX'),('OANDA','XAUUSD'),('FX_IDC','JPYUSD')]:
+              for interval,n in [(Interval.in_30_minute,600),(Interval.in_4_hour,80),(Interval.in_daily,12),(Interval.in_weekly,4)]:
+                  client = TvDatafeed()
+                  try:
+                      bars=client.get_hist(symbol,exchange,interval,n_bars=n)
+                      if bars is not None:
+                          print('LABELS',symbol,interval.value,' '.join(x.strftime('%m%d-%H%M') for x in bars.index),flush=True)
+                  except Exception as exc:
+                      print(type(exc).__name__)
+                  finally:
+                      if client.ws is not None:
+                          client.ws.close()
+          PY
