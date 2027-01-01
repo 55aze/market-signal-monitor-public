@@ -5,7 +5,11 @@ captured 2026-11-10, GitHub run 42803875938, artifact 13757690821.
 Artifact SHA256: 14b529cbdfb058353116e5a1a98bf9c6f3049dbda47219b16249d211c6033adc.
 VIX uses the provider's inclusive-minute boundaries (08:26/15:16 Chicago),
 not the cash-equity calendar. Brent retains dated US/UK DST divergence and
-explicit holidays/early closes. Scope is bounded to the audited 2026 calendar;
+explicit holidays/early closes. Refresh: TradingView run 53084652569, job 164382109115
+(2027-01-01 UTC), session, session_holidays and subsession corrections.
+https://www.ice.com/publicdocs/Trading_Schedule.pdf
+https://www.cboe.com/notices/content/?id=62780
+VIX stops before Jan 18 (holiday plus conflicting short-session correction);
 a later date fails closed until refreshed, never silently assumes no holidays.
 No source values, signal formulas, durable checkpoints or delivery IDs change.
 """
@@ -20,16 +24,28 @@ SPECS = {'BRENT': {'corrections': {'20260525': '2300F-1830',
                            '20261126': '0000-1830',
                            '20261127': '0000-2000',
                            '20261224': '0000-1900',
-                           '20261231': '0000-2000'},
+                           '20261231': '0000-2000',
+                           '20270531': '2300F-1830',
+                           '20270618': '0100-1830',
+                           '20270705': '2300F-1830',
+                           '20270906': '2300F-1830',
+                           '20271125': '0100-1830',
+                           '20271126': '0100-2000',
+                           '20271224': '0100-1300',
+                           '20271231': '0100-2000'},
            'effective': [('20260101', '0100-2300|2300F-2300:2'),
                          ('20260309', '0000-2200|2200F-2200:2'),
                          ('20260330', '0100-2300|2300F-2300:2'),
                          ('20261026', '0000-2200|2200F-2200:2'),
-                         ('20261102', '0100-2300|2300F-2300:2')],
-           'holidays': ['20260101', '20260403', '20261225'],
+                         ('20261102', '0100-2300|2300F-2300:2'),
+                         ('20270315', '0000-2200|2200F-2200:2'),
+                         ('20270329', '0100-2300|2300F-2300:2'),
+                         ('20271101', '0000-2200|2200F-2200:2'),
+                         ('20271108', '0100-2300|2300F-2300:2')],
+           'holidays': ['20260101', '20260403', '20261225', '20270101', '20270326'],
            'timezone': 'Europe/London',
            'valid_from': '2026-01-01',
-           'valid_through': '2026-12-31'},
+           'valid_through': '2027-12-31'},
  'VIX': {'corrections': {'20261127': '0215-0826,0830-1216', '20261224': '0215-0826,0830-1216'},
          'effective': [('20260101', '0215-0826,0830-1516')],
          'holidays': ['20260101',
@@ -41,10 +57,10 @@ SPECS = {'BRENT': {'corrections': {'20260525': '2300F-1830',
                       '20260703',
                       '20260907',
                       '20261126',
-                      '20261225'],
+                      '20261225', '20270101'],
          'timezone': 'America/Chicago',
          'valid_from': '2026-01-01',
-         'valid_through': '2026-12-31'}}
+         'valid_through': '2027-01-17'}}
 
 
 def native_policy(instrument):

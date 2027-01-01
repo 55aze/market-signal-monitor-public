@@ -93,11 +93,11 @@ class AuditedSessionTests(unittest.TestCase):
 
     def test_audit_expiry_is_not_current(self):
         ix=pd.to_datetime(['2026-12-30T08:15Z'],utc=True)
-        result=assess_freshness(ix,VIX,'1D',pd.Timestamp('2027-01-04T22:00Z'),ix[-1],previous_through=ix[-1])
+        result=assess_freshness(ix,VIX,'1D',pd.Timestamp('2027-01-19T22:00Z'),ix[-1],previous_through=ix[-1])
         self.assertEqual(result['status'],'unverifiable')
         self.assertIn('out_of_scope',result['verification'])
         with self.assertRaises(ValueError):
-            confirm(VIX,'1D',['2027-01-04T08:15Z'])
+            confirm(VIX,'1D',['2027-01-19T08:15Z'])
 
     def test_unknown_latest_anchor_not_silently_relabelled(self):
         with self.assertRaises(ValueError):
